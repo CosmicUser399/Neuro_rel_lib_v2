@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}{{ chat.title }} · Engineering Standards RAG{% endblock %}
+
+{% block content %}
+<div class="row spread">
+    <div>
+        <a href="/chats">← Все диалоги</a>
+        <h1>{{ chat.title }}</h1>
+    </div>
+</div>
+<section id="messages" aria-live="polite">
+    {% include "partials/messages.html" %}
+</section>
+<section class="card">
+    <form
+        hx-post="/chats/{{ chat.id }}/messages"
+        hx-target="#messages"
+        hx-disabled-elt="button">
+        <label for="question"><strong>Вопрос по стандартам</strong></label>
+        <textarea
+            id="question"
+            name="question"
+            placeholder="Укажите термин, обозначение или номер пункта…"
+            required></textarea>
+        <div class="row">
+            <button type="submit">Отправить</button>
+            <span class="loading">Поиск и проверка источников…</span>
+        </div>
+    </form>
+</section>
+{% endblock %}

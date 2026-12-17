@@ -17,6 +17,7 @@ _TERMS_SECTION = re.compile(
 )
 _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _TERM_SEPARATOR = re.compile(r"\s+(?:[—–-]|::?)\s+")
+_LOOSE_PERIOD = re.compile(r"(?<!\d)\.(?!\d)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,13 +169,23 @@ def _extract_table_terms(
     return terms
 
 
+def _contents_key(title: str) -> str:
+    """Ignore emphasis and periods that are not part of a number."""
+
+    cleaned = title.casefold().replace("*", "").replace("`", "")
+    cleaned = _LOOSE_PERIOD.sub("", cleaned)
+    return " ".join(cleaned.split())
+
+
 def _validate_contents(
     items: tuple[ContentsItem, ...],
     headings: tuple[Heading, ...],
 ) -> tuple[ContentsItem, ...]:
-    actual_titles = [heading.title.casefold() for heading in headings]
-    normalized_titles = [item.title.casefold() for item in items]
-    if normalized_titles != actual_titles:
+    actual_raw = [heading.title for heading in headings]
+    normalized_raw = [item.title for item in items]
+    actual_keys = [_contents_key(title) for title in actual_raw]
+    normalized_keys = [_contents_key(title) for title in normalized_raw]
+    if actual_keys != normalized_keys:
         raise ValueError(
             "Normalized contents must retain every actual heading in order."
         )

@@ -1,0 +1,48 @@
+<div
+    class="card"
+    hx-get="/standards/table"
+    hx-trigger="every 3s"
+    hx-swap="outerHTML">
+    <div class="row spread">
+        <h2>Корпус</h2>
+        <span class="muted">{{ standards|length }} документ(ов)</span>
+    </div>
+    {% if standards %}
+    <table>
+        <thead>
+            <tr>
+                <th>Название</th>
+                <th>Состояние</th>
+                <th>Ошибка</th>
+                <th>Индекс</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for standard in standards %}
+            <tr>
+                <td>
+                    <strong>{{ standard.name }}</strong><br>
+                    <span class="muted">{{ standard.source_filename }}</span>
+                </td>
+                <td>
+                    <span class="status">{{ standard.status }}</span>
+                </td>
+                <td>{{ standard.error_message or "—" }}</td>
+                <td>
+                    <form
+                        hx-post="/standards/{{ standard.id }}/index"
+                        hx-target="#standards-workspace"
+                        hx-disabled-elt="button">
+                        <input type="hidden" name="action" value="build">
+                        <button type="submit">Построить</button>
+                        <span class="loading">Индексация…</span>
+                    </form>
+                </td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p class="muted">Стандарты ещё не загружены.</p>
+    {% endif %}
+</div>

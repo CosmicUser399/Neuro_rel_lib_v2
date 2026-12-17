@@ -1,0 +1,26 @@
+<article class="card" id="chat-{{ chat.id }}">
+    <h2>Удалить диалог?</h2>
+    <p>
+        Диалог «{{ chat.title }}» и все его сообщения
+        будут удалены без возможности восстановления.
+    </p>
+    <div class="row">
+        <button
+            class="danger"
+            type="button"
+            hx-post="/chats/{{ chat.id }}/delete"
+            hx-target="#chat-list"
+            hx-swap="outerHTML"
+            hx-disabled-elt="this">
+            Удалить
+        </button>
+        <button
+            class="secondary"
+            type="button"
+            hx-get="/chats/{{ chat.id }}/card"
+            hx-target="#chat-{{ chat.id }}"
+            hx-swap="outerHTML">
+            Отмена
+        </button>
+    </div>
+</article>

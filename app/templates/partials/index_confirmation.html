@@ -1,0 +1,21 @@
+<div class="card">
+    <h2>Заменить индекс?</h2>
+    <p>
+        Для стандарта уже существует актуальный индекс.
+        Подтвердите его полную замену.
+    </p>
+    <div class="row">
+        <form
+            hx-post="/standards/{{ standard_id }}/index"
+            hx-target="#standards-workspace">
+            <input type="hidden" name="action" value="overwrite">
+            <button type="submit">Перезаписать</button>
+        </form>
+        <form
+            hx-post="/standards/{{ standard_id }}/index"
+            hx-target="#standards-workspace">
+            <input type="hidden" name="action" value="cancel">
+            <button class="secondary" type="submit">Отмена</button>
+        </form>
+    </div>
+</div>

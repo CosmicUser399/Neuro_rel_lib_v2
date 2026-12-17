@@ -1,0 +1,44 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+# Устанавливаем быстрый менеджер пакетов uv
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+RUN addgroup --system app \
+    && adduser --system --ingroup app app \
+    && mkdir -p /data \
+    && chown app:app /data
+
+# 1. Копируем ТОЛЬКО описание зависимостей (без папки app!)
+COPY pyproject.toml ./
+
+# 2. Создаём пустую заглушку пакета, чтобы поставить только сторонние библиотеки.
+# Этот слой закэшируется и НЕ будет пересобираться при правках кода в app/
+RUN --mount=type=cache,target=/root/.cache/uv \
+    mkdir -p app && touch app/__init__.py \
+    && uv pip install --system . \
+    && rm -rf app
+
+# 3. Теперь копируем весь код проекта и миграции
+COPY README.md alembic.ini ./
+COPY alembic ./alembic
+COPY app ./app
+
+# 4. Быстро регистрируем сам локальный пакет без повторной проверки зависимостей
+RUN uv pip install --system --no-deps .
+
+USER app
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; \
+urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+
+CMD ["sh", "-c", \
+    "alembic upgrade head && exec uvicorn app.main:app \
+    --host 0.0.0.0 --port 8000"]

@@ -56,6 +56,45 @@ def test_explicit_metadata_precedes_structured_enrichment() -> None:
     )
 
 
+def test_enricher_may_normalize_heading_text() -> None:
+    class CleaningEnricher(StubEnricher):
+        def generate_keywords(
+            self,
+            _document: ParsedMarkdown,
+            _seed_keywords: tuple[str, ...],
+        ) -> KeywordResult:
+            return KeywordResult(())
+
+        def normalize_contents(
+            self,
+            _headings: tuple[Heading, ...],
+        ) -> ContentsResult:
+            return ContentsResult(
+                (
+                    ContentsItem(
+                        1,
+                        "ГЛАВА III. ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ",
+                    ),
+                    ContentsItem(
+                        2,
+                        "СТАТЬЯ 7. ТЕХНИЧЕСКИЕ УСТРОЙСТВА",
+                    ),
+                )
+            )
+
+    document = parse_markdown(
+        "# **ГЛАВА III ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ**\n"
+        "## **СТАТЬЯ 7. ТЕХНИЧЕСКИЕ УСТРОЙСТВА**\n"
+    )
+
+    artifacts = build_artifacts(document, CleaningEnricher())
+
+    assert artifacts.contents == (
+        "- ГЛАВА III. ЗАКЛЮЧИТЕЛЬНЫЕ ПОЛОЖЕНИЯ\n"
+        "  - СТАТЬЯ 7. ТЕХНИЧЕСКИЕ УСТРОЙСТВА\n"
+    )
+
+
 def test_enricher_cannot_invent_contents_entries() -> None:
     class InvalidEnricher(StubEnricher):
         def generate_keywords(

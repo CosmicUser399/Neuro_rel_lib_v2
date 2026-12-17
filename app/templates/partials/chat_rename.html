@@ -1,0 +1,34 @@
+<article class="card" id="chat-{{ chat.id }}">
+    <label for="title-{{ chat.id }}">
+        <strong>Название</strong>
+    </label>
+    <div class="row">
+        <form
+            class="row grow"
+            hx-post="/chats/{{ chat.id }}/title"
+            hx-target="#chat-{{ chat.id }}"
+            hx-swap="outerHTML"
+            hx-disabled-elt="find button">
+            <input
+                id="title-{{ chat.id }}"
+                name="title"
+                type="text"
+                value="{{ title_value }}"
+                maxlength="255"
+                required
+                autofocus>
+            <button type="submit">Сохранить</button>
+        </form>
+        <button
+            class="secondary"
+            type="button"
+            hx-get="/chats/{{ chat.id }}/card"
+            hx-target="#chat-{{ chat.id }}"
+            hx-swap="outerHTML">
+            Отмена
+        </button>
+    </div>
+    {% if error_message %}
+    <p class="notice error" role="alert">{{ error_message }}</p>
+    {% endif %}
+</article>

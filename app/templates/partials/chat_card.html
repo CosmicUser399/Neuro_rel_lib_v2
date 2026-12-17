@@ -1,0 +1,29 @@
+<article class="card" id="chat-{{ chat.id }}">
+    <div class="row spread">
+        <div>
+            <h2>{{ chat.title }}</h2>
+            <span class="muted">
+                Обновлён {{ chat.updated_at.strftime("%d.%m.%Y %H:%M") }}
+            </span>
+        </div>
+        <div class="row">
+            <a class="button" href="/chats/{{ chat.id }}">Открыть</a>
+            <button
+                class="secondary"
+                type="button"
+                hx-get="/chats/{{ chat.id }}/rename"
+                hx-target="#chat-{{ chat.id }}"
+                hx-swap="outerHTML">
+                Редактировать
+            </button>
+            <button
+                class="danger"
+                type="button"
+                hx-get="/chats/{{ chat.id }}/delete"
+                hx-target="#chat-{{ chat.id }}"
+                hx-swap="outerHTML">
+                Удалить
+            </button>
+        </div>
+    </div>
+</article>

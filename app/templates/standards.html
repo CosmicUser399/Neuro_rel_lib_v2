@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+
+{% block title %}Стандарты · Engineering Standards RAG{% endblock %}
+
+{% block content %}
+<h1>Инженерные стандарты</h1>
+<section class="card">
+    <h2>Загрузить Markdown</h2>
+    <form
+        class="row"
+        enctype="multipart/form-data"
+        hx-encoding="multipart/form-data"
+        hx-post="/standards/upload"
+        hx-target="#standards-workspace"
+        hx-disabled-elt="button">
+        <input type="file" name="document" accept=".md,text/markdown" required>
+        <button type="submit">Загрузить</button>
+        <span class="loading" aria-live="polite">Обработка…</span>
+    </form>
+</section>
+<section id="standards-workspace">
+    {% include "partials/standards_workspace.html" %}
+</section>
+{% endblock %}

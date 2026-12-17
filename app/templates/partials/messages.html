@@ -1,0 +1,36 @@
+{% if error_message %}
+<div class="notice error" role="alert">{{ error_message }}</div>
+{% endif %}
+{% if chat.messages %}
+    {% for message in chat.messages %}
+    <article class="card message {{ message.role }}">
+        <strong>
+            {{ "Вы" if message.role == "user" else "Ассистент" }}
+        </strong>
+        <p class="message-content">{{ message.content }}</p>
+        {% if message.citations %}
+        <details>
+            <summary>Фрагменты ({{ message.citations|length }})</summary>
+            <ol>
+            {% for citation in message.citations %}
+                <li class="citation">
+                    Стандарт {{ citation.standard_id }} —
+                    {{ citation.section or "раздел не указан" }}
+                    {% if citation.clause %}, п. {{ citation.clause }}{% endif %}
+                    {% if citation.excerpt %}
+                    <blockquote>{{ citation.excerpt }}</blockquote>
+                    {% endif %}
+                </li>
+            {% endfor %}
+            </ol>
+        </details>
+        {% endif %}
+    </article>
+    {% endfor %}
+{% else %}
+<section class="card">
+    <p class="muted">
+        Сообщений пока нет. Ответ будет основан только на готовых индексах.
+    </p>
+</section>
+{% endif %}

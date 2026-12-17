@@ -1,0 +1,13 @@
+<div id="chat-list">
+{% if chats %}
+    {% for chat in chats %}
+        {% include "partials/chat_card.html" %}
+    {% endfor %}
+{% else %}
+<section class="card">
+    <p class="muted">
+        Диалогов пока нет. Создайте первый, чтобы задать вопрос по корпусу.
+    </p>
+</section>
+{% endif %}
+</div>

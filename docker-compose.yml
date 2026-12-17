@@ -1,0 +1,31 @@
+services:
+    app:
+        build:
+            context: .
+        environment:
+            APP_DATA_DIR: /data
+            APP_DATABASE_URL: sqlite:////data/app.db
+            APP_ENVIRONMENT: production
+            APP_OPENAI_API_KEY: ${APP_OPENAI_API_KEY:-}
+        ports:
+            - "8000:8000"
+        volumes:
+            - rag-data:/data
+        restart: unless-stopped
+        healthcheck:
+            test:
+                - CMD
+                - python
+                - -c
+                - >-
+                    import urllib.request;
+                    urllib.request.urlopen(
+                    'http://127.0.0.1:8000/api/health',
+                    timeout=3)
+            interval: 30s
+            timeout: 5s
+            start_period: 20s
+            retries: 3
+
+volumes:
+    rag-data:

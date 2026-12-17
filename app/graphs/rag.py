@@ -657,12 +657,16 @@ def _validated_citations(
 ) -> tuple[RAGCitation, ...]:
     by_id = {hit.chunk.chunk_id: hit.chunk for hit in evidence}
     citations: list[RAGCitation] = []
-    seen: set[str] = set()
+    seen_ids: set[str] = set()
+    seen_texts: set[str] = set()
     for identifier in requested_ids:
         chunk = by_id.get(identifier)
-        if chunk is None or identifier in seen:
+        if chunk is None or identifier in seen_ids:
             continue
-        seen.add(identifier)
+        if chunk.text in seen_texts:
+            continue
+        seen_ids.add(identifier)
+        seen_texts.add(chunk.text)
         citations.append(
             RAGCitation(
                 chunk_id=chunk.chunk_id,
@@ -680,11 +684,20 @@ def _render_answer(
     answer: str,
     citations: tuple[RAGCitation, ...],
 ) -> str:
-    sources = []
-    for position, citation in enumerate(citations, start=1):
+    sources: list[str] = []
+    seen: set[tuple[str, str, str | None]] = set()
+    for citation in citations:
+        source_key = (
+            citation.standard_id,
+            citation.section,
+            citation.clause,
+        )
+        if source_key in seen:
+            continue
+        seen.add(source_key)
         clause = f", п. {citation.clause}" if citation.clause else ""
         sources.append(
-            f"[{position}] {citation.standard_name} — "
+            f"[{len(sources) + 1}] {citation.standard_name} — "
             f"{citation.section}{clause}"
         )
     return f"{answer.strip()}\n\nИсточники:\n" + "\n".join(sources)

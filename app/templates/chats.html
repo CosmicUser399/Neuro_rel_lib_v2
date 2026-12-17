@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+
+{% block title %}Диалоги · Engineering Standards RAG{% endblock %}
+
+{% block content %}
+<div class="row spread">
+    <h1>История диалогов</h1>
+    <button hx-post="/chats" type="button">Новый диалог</button>
+</div>
+{% include "partials/chat_list.html" %}
+{% endblock %}
