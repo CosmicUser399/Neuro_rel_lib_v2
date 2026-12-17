@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     )
     openai_api_key: str | None = None
     metadata_model: str = "gpt-4o-mini"
+    rag_model: str = "gpt-4o-mini"
     embedding_model: str = "text-embedding-3-large"
     chunk_max_chars: int = Field(default=1800, ge=200, le=20000)
     chunk_overlap_chars: int = Field(default=200, ge=0, le=2000)
@@ -36,6 +37,10 @@ class Settings(BaseSettings):
         le=20000,
     )
     retrieval_top_k: int = Field(default=10, ge=1, le=100)
+    rag_max_standards: int = Field(default=5, ge=1, le=20)
+    rag_hits_per_standard: int = Field(default=6, ge=1, le=50)
+    rag_max_evidence: int = Field(default=12, ge=1, le=100)
+    rag_route_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
 
     @property
     def documents_dir(self) -> Path:
