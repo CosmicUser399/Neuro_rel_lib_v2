@@ -1,0 +1,77 @@
+"""Tests for ingestion metadata generation."""
+
+import pytest
+
+from app.graphs.ingestion import (
+    ContentsItem,
+    ContentsResult,
+    KeywordResult,
+    build_artifacts,
+)
+from app.parsers.markdown import Heading, ParsedMarkdown, parse_markdown
+
+
+class StubEnricher:
+    """Return predictable structured enrichment."""
+
+    def generate_keywords(
+        self,
+        _document: ParsedMarkdown,
+        seed_keywords: tuple[str, ...],
+    ) -> KeywordResult:
+        assert seed_keywords == ("прочность", "давление", "клапан")
+        return KeywordResult(("материал", "ПРОЧНОСТЬ"))
+
+    def normalize_contents(
+        self,
+        headings: tuple[Heading, ...],
+    ) -> ContentsResult:
+        return ContentsResult(
+            tuple(
+                ContentsItem(item.level, item.title.strip())
+                for item in headings
+            )
+        )
+
+
+def test_explicit_metadata_precedes_structured_enrichment() -> None:
+    document = parse_markdown(
+        """# Standard
+## Ключевые слова
+прочность, давление
+## Термины и определения
+клапан — устройство управления потоком
+"""
+    )
+
+    artifacts = build_artifacts(document, StubEnricher())
+
+    assert artifacts.keywords == (
+        "прочность\nдавление\nклапан\nматериал\n"
+    )
+    assert artifacts.contents == (
+        "- Standard\n"
+        "  - Ключевые слова\n"
+        "  - Термины и определения\n"
+    )
+
+
+def test_enricher_cannot_invent_contents_entries() -> None:
+    class InvalidEnricher(StubEnricher):
+        def generate_keywords(
+            self,
+            _document: ParsedMarkdown,
+            _seed_keywords: tuple[str, ...],
+        ) -> KeywordResult:
+            return KeywordResult(())
+
+        def normalize_contents(
+            self,
+            _headings: tuple[Heading, ...],
+        ) -> ContentsResult:
+            return ContentsResult((ContentsItem(1, "Invented"),))
+
+    document = parse_markdown("# Actual")
+
+    with pytest.raises(ValueError, match="retain every actual heading"):
+        build_artifacts(document, InvalidEnricher())

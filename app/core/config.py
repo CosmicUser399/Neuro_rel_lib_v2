@@ -26,6 +26,7 @@ class Settings(BaseSettings):
         gt=0,
     )
     openai_api_key: str | None = None
+    metadata_model: str = "gpt-4o-mini"
     embedding_model: str = "text-embedding-3-large"
     retrieval_top_k: int = Field(default=10, ge=1, le=100)
 
