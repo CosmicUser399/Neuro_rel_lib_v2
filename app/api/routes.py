@@ -11,9 +11,15 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.db.models import Standard
 from app.db.session import get_session
+from app.services.indexing import (
+    BuildDisposition,
+    IndexBuildFailedError,
+    IndexingService,
+)
 from app.services.standards import (
     DuplicateStandardError,
     IngestionFailedError,
+    StandardNotFoundError,
     StandardsService,
     UploadValidationError,
 )
@@ -41,6 +47,21 @@ class StandardResponse(BaseModel):
     error_message: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class IndexBuildRequest(BaseModel):
+    """Explicit action for creating or replacing an index."""
+
+    action: Literal["build", "overwrite", "cancel"] = "build"
+
+
+class IndexBuildResponse(BaseModel):
+    """Result of an index build decision."""
+
+    status: BuildDisposition
+    standard_id: str
+    build_id: str | None = None
+    manifest_path: str | None = None
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -94,3 +115,36 @@ async def upload_standard(
         ) from error
     except IngestionFailedError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post(
+    "/standards/{standard_id}/index",
+    response_model=IndexBuildResponse,
+)
+def build_standard_index(
+    standard_id: str,
+    request: IndexBuildRequest,
+    session: DatabaseSession,
+) -> IndexBuildResponse:
+    """Build, explicitly replace, or cancel replacing an index."""
+
+    service = IndexingService(session)
+    try:
+        result = service.request_build(
+            standard_id,
+            overwrite=request.action == "overwrite",
+            cancel=request.action == "cancel",
+        )
+    except StandardNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Standard not found.",
+        ) from error
+    except IndexBuildFailedError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return IndexBuildResponse(
+        status=result.status,
+        standard_id=result.standard_id,
+        build_id=result.build_id,
+        manifest_path=result.manifest_path,
+    )

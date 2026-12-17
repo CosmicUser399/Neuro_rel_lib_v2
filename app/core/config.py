@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     metadata_model: str = "gpt-4o-mini"
     embedding_model: str = "text-embedding-3-large"
+    chunk_max_chars: int = Field(default=1800, ge=200, le=20000)
+    chunk_overlap_chars: int = Field(default=200, ge=0, le=2000)
+    table_chunk_max_chars: int = Field(
+        default=1200,
+        ge=200,
+        le=20000,
+    )
     retrieval_top_k: int = Field(default=10, ge=1, le=100)
 
     @property

@@ -1,0 +1,849 @@
+"""Structural indexing and hybrid retrieval for engineering standards."""
+
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, Protocol, cast
+from uuid import uuid4
+
+import faiss
+import numpy as np
+from langchain_openai import OpenAIEmbeddings
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.db.models import IndexBuild, ProcessingStatus, Standard
+from app.parsers.markdown import (
+    DocumentSection,
+    HtmlTable,
+    ParsedMarkdown,
+    parse_markdown,
+)
+from app.services.standards import StandardNotFoundError
+from app.storage import LocalStorage
+
+_TOKEN_PATTERN = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
+_CLAUSE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)*)\b")
+_MANIFEST_VERSION = 1
+_RRF_K = 60
+
+
+class EmbeddingProvider(Protocol):
+    """Minimal embedding interface used by the index service."""
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        """Embed document texts."""
+
+    def embed_query(self, text: str) -> list[float]:
+        """Embed one search query."""
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkingConfig:
+    """Parameters that fully determine structural chunk boundaries."""
+
+    max_chars: int = 1800
+    overlap_chars: int = 200
+    table_max_chars: int = 1200
+
+    def __post_init__(self) -> None:
+        if self.max_chars < 200:
+            raise ValueError("max_chars must be at least 200.")
+        if self.overlap_chars < 0:
+            raise ValueError("overlap_chars cannot be negative.")
+        if self.overlap_chars >= self.max_chars:
+            raise ValueError("overlap_chars must be less than max_chars.")
+        if self.table_max_chars < 200:
+            raise ValueError("table_max_chars must be at least 200.")
+
+
+@dataclass(frozen=True, slots=True)
+class IndexChunk:
+    """One source-addressable retrieval unit."""
+
+    chunk_id: str
+    standard_id: str
+    standard_name: str
+    section: str
+    clause: str | None
+    text: str
+    source_start_line: int
+    source_end_line: int
+    kind: str = "text"
+
+
+@dataclass(frozen=True, slots=True)
+class SearchHit:
+    """A chunk returned by reciprocal-rank fusion."""
+
+    chunk: IndexChunk
+    score: float
+    dense_rank: int | None
+    lexical_rank: int | None
+
+
+class BuildDisposition(StrEnum):
+    """Outcome of an index-build request."""
+
+    BUILT = "built"
+    CONFIRMATION_REQUIRED = "confirmation_required"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True, slots=True)
+class BuildResult:
+    """Serializable result of a build, overwrite, or cancel request."""
+
+    status: BuildDisposition
+    standard_id: str
+    build_id: str | None = None
+    manifest_path: str | None = None
+
+
+class IndexNotReadyError(RuntimeError):
+    """No valid current index is available for retrieval."""
+
+
+class IndexBuildFailedError(RuntimeError):
+    """An index build failed after its database record was created."""
+
+
+class IndexingService:
+    """Build per-standard indexes and run hybrid retrieval."""
+
+    def __init__(
+        self,
+        session: Session,
+        settings: Settings | None = None,
+        storage: LocalStorage | None = None,
+        embeddings: EmbeddingProvider | None = None,
+    ) -> None:
+        self._session = session
+        self._settings = settings or get_settings()
+        self._storage = storage or LocalStorage(self._settings)
+        self._chunking = ChunkingConfig(
+            max_chars=self._settings.chunk_max_chars,
+            overlap_chars=self._settings.chunk_overlap_chars,
+            table_max_chars=self._settings.table_chunk_max_chars,
+        )
+        self._embeddings = embeddings
+
+    def request_build(
+        self,
+        standard_id: str,
+        *,
+        overwrite: bool = False,
+        cancel: bool = False,
+    ) -> BuildResult:
+        """Build an index or require explicit replacement confirmation."""
+
+        standard = self._get_standard(standard_id)
+        if cancel:
+            return BuildResult(
+                status=BuildDisposition.CANCELLED,
+                standard_id=standard.id,
+            )
+
+        index_directory = self._storage.index_dir(standard.id)
+        manifest = self._valid_manifest(standard, index_directory)
+        if manifest is not None and not overwrite:
+            return BuildResult(
+                status=BuildDisposition.CONFIRMATION_REQUIRED,
+                standard_id=standard.id,
+                manifest_path=str(index_directory / "manifest.json"),
+            )
+        return self._build(standard, index_directory)
+
+    def search(
+        self,
+        standard_id: str,
+        query: str,
+        top_k: int | None = None,
+    ) -> list[SearchHit]:
+        """Search one current index with dense and BM25 retrieval."""
+
+        if not query.strip():
+            return []
+        standard = self._get_standard(standard_id)
+        index_directory = self._storage.index_dir(standard.id)
+        manifest = self._valid_manifest(standard, index_directory)
+        if manifest is None:
+            self._mark_stale(standard)
+            raise IndexNotReadyError(
+                f"Standard {standard_id} has no valid current index."
+            )
+
+        chunks = _read_chunks(index_directory / "chunks.json")
+        limit = min(top_k or self._settings.retrieval_top_k, len(chunks))
+        if limit == 0:
+            return []
+        candidate_limit = min(max(limit * 3, limit), len(chunks))
+        dense_ranks = self._dense_ranks(
+            index_directory,
+            query,
+            candidate_limit,
+        )
+        lexical_ranks = _bm25_ranks(
+            query,
+            chunks,
+            index_directory / "bm25.json",
+            candidate_limit,
+        )
+        return _fuse_ranks(chunks, dense_ranks, lexical_ranks, limit)
+
+    def _build(
+        self,
+        standard: Standard,
+        index_directory: Path,
+    ) -> BuildResult:
+        build = IndexBuild(
+            id=str(uuid4()),
+            standard_id=standard.id,
+            status=ProcessingStatus.PROCESSING,
+            source_sha256=standard.sha256,
+        )
+        standard.status = ProcessingStatus.PROCESSING
+        standard.error_message = None
+        self._session.add(build)
+        self._session.commit()
+
+        temporary = Path(
+            tempfile.mkdtemp(
+                prefix=f".{standard.id}.",
+                dir=index_directory.parent,
+            )
+        )
+        try:
+            source = self._source_path(standard).read_text(
+                encoding="utf-8-sig"
+            )
+            chunks = build_structural_chunks(
+                parse_markdown(source),
+                standard.id,
+                standard.name,
+                self._chunking,
+            )
+            if not chunks:
+                raise ValueError("The document produced no indexable chunks.")
+            vectors: np.ndarray[Any, np.dtype[np.float32]] = np.asarray(
+                self._embedding_provider().embed_documents(
+                    [chunk.text for chunk in chunks]
+                ),
+                dtype=np.float32,
+            )
+            _validate_vectors(vectors, len(chunks))
+            faiss.normalize_L2(vectors)
+            index = faiss.IndexFlatIP(vectors.shape[1])
+            index.add(vectors)
+            faiss.write_index(index, str(temporary / "vectors.faiss"))
+            _write_json(
+                temporary / "chunks.json",
+                [asdict(chunk) for chunk in chunks],
+            )
+            _write_bm25(temporary / "bm25.json", chunks)
+            manifest = self._create_manifest(
+                standard,
+                chunks,
+                vectors.shape[1],
+                temporary,
+            )
+            _write_json(temporary / "manifest.json", manifest)
+            _replace_directory(temporary, index_directory)
+
+            manifest_path = index_directory / "manifest.json"
+            build.status = ProcessingStatus.READY
+            build.manifest_path = str(manifest_path)
+            build.completed_at = datetime.now(UTC)
+            standard.status = ProcessingStatus.READY
+            self._session.commit()
+            return BuildResult(
+                status=BuildDisposition.BUILT,
+                standard_id=standard.id,
+                build_id=build.id,
+                manifest_path=str(manifest_path),
+            )
+        except Exception as error:
+            shutil.rmtree(temporary, ignore_errors=True)
+            self._session.rollback()
+            persisted_build = self._session.get(IndexBuild, build.id)
+            persisted_standard = self._session.get(Standard, standard.id)
+            if persisted_build is not None:
+                persisted_build.status = ProcessingStatus.FAILED
+                persisted_build.error_message = _error_message(error)
+                persisted_build.completed_at = datetime.now(UTC)
+            if persisted_standard is not None:
+                persisted_standard.status = ProcessingStatus.FAILED
+                persisted_standard.error_message = _error_message(error)
+            self._session.commit()
+            raise IndexBuildFailedError(
+                f"Could not index standard {standard.id}."
+            ) from error
+
+    def _dense_ranks(
+        self,
+        index_directory: Path,
+        query: str,
+        limit: int,
+    ) -> dict[int, int]:
+        index = faiss.read_index(str(index_directory / "vectors.faiss"))
+        vector: np.ndarray[Any, np.dtype[np.float32]] = np.asarray(
+            [self._embedding_provider().embed_query(query)],
+            dtype=np.float32,
+        )
+        if vector.ndim != 2 or vector.shape[1] != index.d:
+            raise IndexNotReadyError(
+                "Query embedding dimension does not match the index."
+            )
+        faiss.normalize_L2(vector)
+        _scores, identifiers = index.search(vector, limit)
+        return {
+            int(identifier): rank
+            for rank, identifier in enumerate(identifiers[0], start=1)
+            if identifier >= 0
+        }
+
+    def _embedding_provider(self) -> EmbeddingProvider:
+        if self._embeddings is None:
+            if not self._settings.openai_api_key:
+                raise ValueError(
+                    "APP_OPENAI_API_KEY is required for indexing."
+                )
+            self._embeddings = OpenAIEmbeddings(
+                api_key=self._settings.openai_api_key,
+                model=self._settings.embedding_model,
+            )
+        return self._embeddings
+
+    def _valid_manifest(
+        self,
+        standard: Standard,
+        directory: Path,
+    ) -> dict[str, Any] | None:
+        path = directory / "manifest.json"
+        latest_build = self._session.scalar(
+            select(IndexBuild)
+            .where(
+                IndexBuild.standard_id == standard.id,
+                IndexBuild.status == ProcessingStatus.READY,
+            )
+            .order_by(IndexBuild.created_at.desc())
+        )
+        if (
+            latest_build is None
+            or latest_build.source_sha256 != standard.sha256
+            or latest_build.manifest_path is None
+            or Path(latest_build.manifest_path).resolve()
+            != path.resolve()
+        ):
+            return None
+        try:
+            manifest = cast(
+                dict[str, Any],
+                json.loads(path.read_text(encoding="utf-8")),
+            )
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return None
+        expected = {
+            "version": _MANIFEST_VERSION,
+            "standard_id": standard.id,
+            "source_sha256": standard.sha256,
+            "embedding_model": self._settings.embedding_model,
+            "chunking": asdict(self._chunking),
+        }
+        if any(manifest.get(key) != value for key, value in expected.items()):
+            return None
+        files = manifest.get("files")
+        if not isinstance(files, dict):
+            return None
+        for filename in ("vectors.faiss", "chunks.json", "bm25.json"):
+            digest = files.get(filename)
+            target = directory / filename
+            if not isinstance(digest, str) or not target.is_file():
+                return None
+            if _file_sha256(target) != digest:
+                return None
+        return manifest
+
+    def _create_manifest(
+        self,
+        standard: Standard,
+        chunks: Sequence[IndexChunk],
+        dimension: int,
+        directory: Path,
+    ) -> dict[str, Any]:
+        filenames = ("vectors.faiss", "chunks.json", "bm25.json")
+        return {
+            "version": _MANIFEST_VERSION,
+            "standard_id": standard.id,
+            "standard_name": standard.name,
+            "source_sha256": standard.sha256,
+            "embedding_model": self._settings.embedding_model,
+            "embedding_dimension": dimension,
+            "chunking": asdict(self._chunking),
+            "chunk_count": len(chunks),
+            "built_at": datetime.now(UTC).isoformat(),
+            "files": {
+                filename: _file_sha256(directory / filename)
+                for filename in filenames
+            },
+        }
+
+    def _get_standard(self, standard_id: str) -> Standard:
+        standard = self._session.get(Standard, standard_id)
+        if standard is None:
+            raise StandardNotFoundError(standard_id)
+        return standard
+
+    def _source_path(self, standard: Standard) -> Path:
+        directory = self._storage.standard_dir(
+            "documents",
+            standard.id,
+        )
+        path = (directory / standard.source_filename).resolve()
+        if directory.resolve() not in path.parents:
+            raise ValueError("Stored source path escapes its standard.")
+        return path
+
+    def _mark_stale(self, standard: Standard) -> None:
+        standard.status = ProcessingStatus.STALE
+        latest = self._session.scalar(
+            select(IndexBuild)
+            .where(IndexBuild.standard_id == standard.id)
+            .order_by(IndexBuild.created_at.desc())
+        )
+        if latest is not None and latest.status == ProcessingStatus.READY:
+            latest.status = ProcessingStatus.STALE
+        self._session.commit()
+
+
+def build_structural_chunks(
+    document: ParsedMarkdown,
+    standard_id: str,
+    standard_name: str,
+    config: ChunkingConfig | None = None,
+) -> list[IndexChunk]:
+    """Chunk by heading and table boundaries while repeating context."""
+
+    active_config = config or ChunkingConfig()
+    chunks: list[IndexChunk] = []
+    lines = document.text.splitlines()
+    for section in document.sections:
+        tables = [
+            table
+            for table in document.tables
+            if _table_in_section(table, section)
+        ]
+        body = _section_without_tables(section, tables, lines)
+        heading_path = (
+            section.heading.path
+            if section.heading is not None
+            else (standard_name,)
+        )
+        section_name = " > ".join(heading_path)
+        clause = _clause(heading_path[-1])
+        for text, start_line, end_line in _split_text_section(
+            body,
+            section.source.start_line,
+            active_config,
+        ):
+            chunks.append(
+                _make_chunk(
+                    standard_id,
+                    standard_name,
+                    section_name,
+                    clause,
+                    text,
+                    start_line,
+                    end_line,
+                    "text",
+                )
+            )
+        for table in tables:
+            for table_text in _split_table(
+                table,
+                active_config.table_max_chars,
+            ):
+                chunks.append(
+                    _make_chunk(
+                        standard_id,
+                        standard_name,
+                        section_name,
+                        clause,
+                        table_text,
+                        table.source.start_line,
+                        table.source.end_line,
+                        "table",
+                    )
+                )
+    return chunks
+
+
+def _make_chunk(
+    standard_id: str,
+    standard_name: str,
+    section: str,
+    clause: str | None,
+    body: str,
+    start_line: int,
+    end_line: int,
+    kind: str,
+) -> IndexChunk:
+    context = f"Стандарт: {standard_name}\nРаздел: {section}"
+    text = f"{context}\n\n{body}".strip()
+    identity = "\0".join(
+        (
+            standard_id,
+            section,
+            str(start_line),
+            str(end_line),
+            kind,
+            body,
+        )
+    )
+    chunk_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+    return IndexChunk(
+        chunk_id=chunk_id,
+        standard_id=standard_id,
+        standard_name=standard_name,
+        section=section,
+        clause=clause,
+        text=text,
+        source_start_line=start_line,
+        source_end_line=end_line,
+        kind=kind,
+    )
+
+
+def _split_text_section(
+    text: str,
+    start_line: int,
+    config: ChunkingConfig,
+) -> list[tuple[str, int, int]]:
+    stripped = text.strip()
+    if not stripped:
+        return []
+    paragraphs = [
+        paragraph.strip()
+        for paragraph in re.split(r"\n\s*\n", stripped)
+        if paragraph.strip()
+    ]
+    results: list[tuple[str, int, int]] = []
+    current: list[str] = []
+    current_length = 0
+    line_cursor = start_line
+    chunk_start = start_line
+    for paragraph in paragraphs:
+        paragraph_lines = paragraph.count("\n") + 1
+        if len(paragraph) > config.max_chars:
+            if current:
+                joined = "\n\n".join(current)
+                results.append(
+                    (joined, chunk_start, line_cursor - 1)
+                )
+                current = []
+                current_length = 0
+            for part in _split_long_text(
+                paragraph,
+                config.max_chars,
+                config.overlap_chars,
+            ):
+                results.append(
+                    (
+                        part,
+                        line_cursor,
+                        line_cursor + paragraph_lines - 1,
+                    )
+                )
+            line_cursor += paragraph_lines + 1
+            chunk_start = line_cursor
+            continue
+        added = len(paragraph) + (2 if current else 0)
+        if current and current_length + added > config.max_chars:
+            results.append(
+                ("\n\n".join(current), chunk_start, line_cursor - 1)
+            )
+            current = []
+            current_length = 0
+            chunk_start = line_cursor
+        current.append(paragraph)
+        current_length += len(paragraph) + (2 if len(current) > 1 else 0)
+        line_cursor += paragraph_lines + 1
+    if current:
+        results.append(
+            (
+                "\n\n".join(current),
+                chunk_start,
+                max(chunk_start, line_cursor - 1),
+            )
+        )
+    return results
+
+
+def _split_long_text(
+    text: str,
+    max_chars: int,
+    overlap_chars: int,
+) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    while start < len(text):
+        desired_end = min(start + max_chars, len(text))
+        end = desired_end
+        if desired_end < len(text):
+            boundary = max(
+                text.rfind(". ", start, desired_end),
+                text.rfind("\n", start, desired_end),
+                text.rfind(" ", start, desired_end),
+            )
+            if boundary > start + max_chars // 2:
+                end = boundary + 1
+        parts.append(text[start:end].strip())
+        if end >= len(text):
+            break
+        start = max(start + 1, end - overlap_chars)
+    return [part for part in parts if part]
+
+
+def _split_table(table: HtmlTable, max_chars: int) -> list[str]:
+    if not table.rows:
+        return []
+    header = " | ".join(table.rows[0])
+    groups: list[str] = []
+    current = [header]
+    for row in table.rows[1:]:
+        serialized = " | ".join(row)
+        if len(header) + len(serialized) + 1 > max_chars:
+            if len(current) > 1:
+                groups.append("\n".join(current))
+                current = [header]
+            available = max(1, max_chars - len(header) - 1)
+            groups.extend(
+                f"{header}\n{part}"
+                for part in _split_long_text(serialized, available, 0)
+            )
+            continue
+        proposed = "\n".join([*current, serialized])
+        if len(proposed) > max_chars and len(current) > 1:
+            groups.append("\n".join(current))
+            current = [header, serialized]
+        else:
+            current.append(serialized)
+    if len(current) > 1 or not groups:
+        groups.append("\n".join(current))
+    return groups
+
+
+def _section_without_tables(
+    section: DocumentSection,
+    tables: Sequence[HtmlTable],
+    lines: Sequence[str],
+) -> str:
+    if not tables:
+        return section.text
+    excluded = {
+        line
+        for table in tables
+        for line in range(
+            table.source.start_line,
+            table.source.end_line + 1,
+        )
+    }
+    return "\n".join(
+        lines[line - 1]
+        for line in range(
+            section.source.start_line,
+            section.source.end_line + 1,
+        )
+        if line not in excluded
+    ).strip()
+
+
+def _table_in_section(
+    table: HtmlTable,
+    section: DocumentSection,
+) -> bool:
+    return (
+        section.source.start_line
+        <= table.source.start_line
+        <= section.source.end_line
+    )
+
+
+def _clause(title: str) -> str | None:
+    match = _CLAUSE_PATTERN.match(title)
+    return match.group(1) if match else None
+
+
+def _tokenize(text: str) -> list[str]:
+    return [token.casefold() for token in _TOKEN_PATTERN.findall(text)]
+
+
+def _write_bm25(path: Path, chunks: Sequence[IndexChunk]) -> None:
+    tokenized = [_tokenize(chunk.text) for chunk in chunks]
+    frequencies: Counter[str] = Counter()
+    for tokens in tokenized:
+        frequencies.update(set(tokens))
+    _write_json(
+        path,
+        {
+            "version": 1,
+            "k1": 1.5,
+            "b": 0.75,
+            "document_count": len(tokenized),
+            "average_length": (
+                sum(map(len, tokenized)) / len(tokenized)
+                if tokenized
+                else 0.0
+            ),
+            "document_frequencies": dict(frequencies),
+        },
+    )
+
+
+def _bm25_ranks(
+    query: str,
+    chunks: Sequence[IndexChunk],
+    path: Path,
+    limit: int,
+) -> dict[int, int]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    query_tokens = _tokenize(query)
+    if not query_tokens:
+        return {}
+    document_count = int(data["document_count"])
+    average_length = float(data["average_length"]) or 1.0
+    frequencies = data["document_frequencies"]
+    k1 = float(data["k1"])
+    b = float(data["b"])
+    scores: list[tuple[int, float]] = []
+    for index, chunk in enumerate(chunks):
+        tokens = _tokenize(chunk.text)
+        counts = Counter(tokens)
+        score = 0.0
+        for token in query_tokens:
+            document_frequency = int(frequencies.get(token, 0))
+            if not document_frequency:
+                continue
+            inverse_frequency = math.log(
+                1
+                + (
+                    document_count
+                    - document_frequency
+                    + 0.5
+                )
+                / (document_frequency + 0.5)
+            )
+            term_frequency = counts[token]
+            denominator = term_frequency + k1 * (
+                1 - b + b * len(tokens) / average_length
+            )
+            score += inverse_frequency * (
+                term_frequency * (k1 + 1) / denominator
+            )
+        if score > 0:
+            scores.append((index, score))
+    scores.sort(key=lambda item: (-item[1], item[0]))
+    return {
+        index: rank
+        for rank, (index, _score) in enumerate(
+            scores[:limit],
+            start=1,
+        )
+    }
+
+
+def _fuse_ranks(
+    chunks: Sequence[IndexChunk],
+    dense: dict[int, int],
+    lexical: dict[int, int],
+    limit: int,
+) -> list[SearchHit]:
+    identifiers = set(dense) | set(lexical)
+    scored = [
+        (
+            identifier,
+            (1 / (_RRF_K + dense[identifier]) if identifier in dense else 0)
+            + (
+                1 / (_RRF_K + lexical[identifier])
+                if identifier in lexical
+                else 0
+            ),
+        )
+        for identifier in identifiers
+    ]
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    return [
+        SearchHit(
+            chunk=chunks[identifier],
+            score=score,
+            dense_rank=dense.get(identifier),
+            lexical_rank=lexical.get(identifier),
+        )
+        for identifier, score in scored[:limit]
+    ]
+
+
+def _read_chunks(path: Path) -> list[IndexChunk]:
+    values = json.loads(path.read_text(encoding="utf-8"))
+    return [IndexChunk(**value) for value in values]
+
+
+def _validate_vectors(vectors: np.ndarray[Any, Any], count: int) -> None:
+    if vectors.ndim != 2 or vectors.shape[0] != count:
+        raise ValueError("Embedding provider returned an invalid shape.")
+    if vectors.shape[1] == 0:
+        raise ValueError("Embedding vectors cannot be empty.")
+    if not np.isfinite(vectors).all():
+        raise ValueError("Embedding vectors must contain finite values.")
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.write_text(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file_object:
+        for block in iter(lambda: file_object.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _replace_directory(source: Path, target: Path) -> None:
+    backup = target.with_name(f".{target.name}.backup-{uuid4().hex}")
+    had_target = target.exists()
+    try:
+        if had_target:
+            os.replace(target, backup)
+        os.replace(source, target)
+    except BaseException:
+        if had_target and backup.exists() and not target.exists():
+            os.replace(backup, target)
+        raise
+    else:
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _error_message(error: Exception) -> str:
+    message = " ".join(str(error).split())
+    return f"{type(error).__name__}: {message}"[:2000]
