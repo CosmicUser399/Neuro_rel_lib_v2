@@ -237,13 +237,182 @@ def test_decimal_value_does_not_start_a_subclause() -> None:
     assert "2.5 МПа" in chunks[0].text
 
 
+def test_single_level_items_are_separate_chunks() -> None:
+    document = parse_markdown(
+        "## Правила\n\n"
+        "1. Первый пункт.\n\n"
+        "2. Второй пункт.\n\n"
+        "3. Третий пункт.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == ["1", "2", "3"]
+    assert "Второй пункт." not in chunks[0].text
+    assert "Первый пункт." not in chunks[1].text
+    assert "Третий пункт." not in chunks[1].text
+
+
+def test_each_section_uses_its_own_numbering_depth() -> None:
+    document = parse_markdown(
+        "## 4. Требования\n\n"
+        "1. Первый.\n\n"
+        "2. Второй.\n\n"
+        "## 5. Методы\n\n"
+        "5.1. Первый метод.\n\n"
+        "5.2. Второй метод.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == [
+        "1",
+        "2",
+        "5.1",
+        "5.2",
+    ]
+    assert "5.1." not in chunks[1].text
+    assert "Первый." not in chunks[2].text
+
+
+def test_indented_number_stays_in_the_current_item() -> None:
+    document = parse_markdown(
+        "## Правила\n\n"
+        "4. Правило применяется с учетом особенностей:\n"
+        "    5. Следующий номер с отступом остается внутри.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].clause == "4"
+    assert "Следующий номер" in chunks[0].text
+
+
+def test_shallower_number_stays_inside_a_deeper_clause() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "7.1.1. Норма включает:\n"
+        "1. первое условие без отступа.\n"
+        "2.5 МПа для корпуса.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].clause == "7.1.1"
+    assert "первое условие" in chunks[0].text
+    assert "2.5 МПа" in chunks[0].text
+
+
+def test_unrelated_shallower_number_is_not_its_own_chunk() -> None:
+    document = parse_markdown(
+        "## Смешанный раздел\n\n"
+        "5.1. Короткий пункт без потомков.\n\n"
+        "8.3.1. Глубокий пункт.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == [None, "8.3.1"]
+    assert "5.1." in chunks[0].text
+    assert "Глубокий пункт." not in chunks[0].text
+
+
+def test_deep_number_without_final_dot_opens_a_chunk() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "7.1.1 Текст без завершающей точки.\n\n"
+        "7.1.2 Следующий пункт.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == ["7.1.1", "7.1.2"]
+    assert "Следующий пункт." not in chunks[0].text
+
+
+def test_single_dot_without_final_dot_is_not_a_clause() -> None:
+    document = parse_markdown(
+        "## Раздел\n\n"
+        "7.1 Текст без точки остается абзацем.\n\n"
+        "Продолжение того же раздела.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].clause is None
+    assert "Продолжение" in chunks[0].text
+
+
+def test_number_inside_a_table_does_not_open_a_chunk() -> None:
+    document = parse_markdown(
+        "## 4.2. Loads\n\n"
+        "Текст раздела.\n\n"
+        "<table>\n"
+        "<tr><td>\n"
+        "1. не пункт\n"
+        "</td></tr>\n"
+        "</table>\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [(chunk.kind, chunk.clause) for chunk in chunks] == [
+        ("text", "4.2"),
+        ("table", "4.2"),
+    ]
+    assert "не пункт" not in chunks[0].text
+
+
 def test_page_break_does_not_split_a_subclause() -> None:
     filler = "Примечание остается в том же пункте. " * 12
     document = parse_markdown(
         "## Таблица 2\n\n"
         "4. Правило применяется с учетом следующих особенностей:\n\n"
         f"{filler}\n\n"
-        "2. суммарное количество опасных веществ находится "
+        "    2. суммарное количество опасных веществ находится "
         "в линейных частях\n\n"
         "----\n"
         "*Страница 33*\n\n"
@@ -265,7 +434,7 @@ def test_page_break_does_not_split_a_subclause() -> None:
     )
 
     assert len(chunks) == 1
-    assert chunks[0].clause is None
+    assert chunks[0].clause == "4"
     assert "Страница 33" not in chunks[0].text
     assert "----" not in chunks[0].text
     assert (

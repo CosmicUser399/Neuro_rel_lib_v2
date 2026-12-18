@@ -30,14 +30,12 @@ from app.parsers.markdown import (
     ParsedMarkdown,
     parse_markdown,
 )
+from app.parsers.numbering import chunk_boundaries
 from app.services.standards import StandardNotFoundError
 from app.storage import LocalStorage
 
 _TOKEN_PATTERN = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _CLAUSE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)*)\b")
-_SUBCLAUSE_LINE = re.compile(
-    r"^[ \t]*(\d+(?:\.\d+)+)(\.)?(?:[ \t]+|$)"
-)
 _PAGE_LABEL = re.compile(
     r"^[ \t]*(?:[*_]+)?[ \t]*страница[ \t]+\d+"
     r"[ \t]*(?:[*_]+)?[ \t]*$",
@@ -45,7 +43,7 @@ _PAGE_LABEL = re.compile(
 )
 _DASH_RULE = re.compile(r"^[ \t]*-{3,}[ \t]*$")
 _PAGE_JOIN = "\u00a0"
-_MANIFEST_VERSION = 3
+_MANIFEST_VERSION = 4
 _RRF_K = 60
 
 
@@ -673,31 +671,13 @@ def _split_table(table: HtmlTable, max_chars: int) -> list[str]:
     return groups
 
 
-def _subclause_number(line: str) -> str | None:
-    """Return a numbered clause that must open its own chunk.
-
-    A trailing dot marks a clause such as ``7.1.`` or ``7.1.1.``.
-    A number with two or more dots is also a clause. A decimal
-    such as ``2.5 МПа`` is left inside the current chunk.
-    """
-
-    match = _SUBCLAUSE_LINE.match(line)
-    if match is None:
-        return None
-    number = match.group(1)
-    has_trailing_dot = match.group(2) is not None
-    if not has_trailing_dot and number.count(".") < 2:
-        return None
-    return number
-
-
 def _subclause_blocks(
     section: DocumentSection,
     tables: Sequence[HtmlTable],
     lines: Sequence[str],
     parent_clause: str | None,
 ) -> list[_ClauseBlock]:
-    """Split a section so each numbered subclause stays intact."""
+    """Split a section at its own numbering depth."""
 
     if not section.text.strip():
         if not tables:
@@ -723,12 +703,7 @@ def _subclause_blocks(
     start = section.source.start_line
     end = section.source.end_line
     cuts: list[tuple[int, str | None]] = [(start, parent_clause)]
-    for line_no in range(start, end + 1):
-        if line_no in excluded or line_no > len(lines):
-            continue
-        number = _subclause_number(lines[line_no - 1])
-        if number is None:
-            continue
+    for line_no, number in chunk_boundaries(section, lines, tables):
         if line_no == start:
             cuts[0] = (start, number)
         else:

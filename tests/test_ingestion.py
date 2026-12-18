@@ -114,3 +114,52 @@ def test_enricher_cannot_invent_contents_entries() -> None:
 
     with pytest.raises(ValueError, match="retain every actual heading"):
         build_artifacts(document, InvalidEnricher())
+
+
+def test_contents_record_section_numbering_depth() -> None:
+    document = parse_markdown(
+        "1. Текст до заголовка.\n\n"
+        "# 4. Требования\n\n"
+        "1. Первый пункт.\n\n"
+        "2. Второй пункт.\n\n"
+        "# 5. Методы\n\n"
+        "5.1. Первый метод.\n\n"
+        "5.2. Второй метод.\n\n"
+        "# Без номеров\n\n"
+        "Обычный текст.\n"
+    )
+
+    artifacts = build_artifacts(document)
+
+    assert artifacts.contents == (
+        "preamble_depth=1\n"
+        "- 4. Требования | depth=1\n"
+        "- 5. Методы | depth=2\n"
+        "- Без номеров\n"
+    )
+
+
+def test_numbering_depth_is_not_taken_from_the_enricher() -> None:
+    class TitleEnricher(StubEnricher):
+        def generate_keywords(
+            self,
+            _document: ParsedMarkdown,
+            _seed_keywords: tuple[str, ...],
+        ) -> KeywordResult:
+            return KeywordResult(())
+
+        def normalize_contents(
+            self,
+            _headings: tuple[Heading, ...],
+        ) -> ContentsResult:
+            return ContentsResult((ContentsItem(1, "Раздел"),))
+
+    document = parse_markdown(
+        "# Раздел\n\n"
+        "1. Первый пункт.\n\n"
+        "2. Второй пункт.\n"
+    )
+
+    artifacts = build_artifacts(document, TitleEnricher())
+
+    assert artifacts.contents == "- Раздел | depth=1\n"

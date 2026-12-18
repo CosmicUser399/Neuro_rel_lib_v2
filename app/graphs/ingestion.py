@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from app.parsers.markdown import Heading, ParsedMarkdown, parse_markdown
+from app.parsers.numbering import document_numbering
 
 _KEYWORD_SECTION = re.compile(
     r"^(?:ключев(?:ые|ое)\s+слов(?:а|о)|keywords?)\b",
@@ -99,9 +100,10 @@ def build_artifacts(
         keywords = _unique((*keywords, *additions.keywords))
         normalized = enricher.normalize_contents(document.headings)
         contents = _validate_contents(normalized.items, document.headings)
+    preamble_depth, depths = document_numbering(document)
     return IngestionArtifacts(
         keywords=_render_keywords(keywords),
-        contents=_render_contents(contents),
+        contents=_render_contents(contents, depths, preamble_depth),
     )
 
 
@@ -211,8 +213,18 @@ def _render_keywords(keywords: tuple[str, ...]) -> str:
     return "".join(f"{keyword}\n" for keyword in keywords)
 
 
-def _render_contents(items: tuple[ContentsItem, ...]) -> str:
-    return "".join(
-        f"{'  ' * (max(item.level, 1) - 1)}- {item.title}\n"
-        for item in items
-    )
+def _render_contents(
+    items: tuple[ContentsItem, ...],
+    depths: tuple[int, ...],
+    preamble_depth: int,
+) -> str:
+    """Render headings and the numbering depth of each section."""
+
+    lines: list[str] = []
+    if preamble_depth > 0:
+        lines.append(f"preamble_depth={preamble_depth}\n")
+    for item, depth in zip(items, depths, strict=True):
+        suffix = f" | depth={depth}" if depth > 0 else ""
+        indent = "  " * (max(item.level, 1) - 1)
+        lines.append(f"{indent}- {item.title}{suffix}\n")
+    return "".join(lines)
