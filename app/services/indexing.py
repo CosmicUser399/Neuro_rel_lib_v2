@@ -35,7 +35,17 @@ from app.storage import LocalStorage
 
 _TOKEN_PATTERN = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _CLAUSE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)*)\b")
-_MANIFEST_VERSION = 1
+_SUBCLAUSE_LINE = re.compile(
+    r"^[ \t]*(\d+(?:\.\d+)+)(\.)?(?:[ \t]+|$)"
+)
+_PAGE_LABEL = re.compile(
+    r"^[ \t]*(?:[*_]+)?[ \t]*страница[ \t]+\d+"
+    r"[ \t]*(?:[*_]+)?[ \t]*$",
+    re.IGNORECASE,
+)
+_DASH_RULE = re.compile(r"^[ \t]*-{3,}[ \t]*$")
+_PAGE_JOIN = "\u00a0"
+_MANIFEST_VERSION = 3
 _RRF_K = 60
 
 
@@ -91,6 +101,17 @@ class SearchHit:
     score: float
     dense_rank: int | None
     lexical_rank: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClauseBlock:
+    """Text and tables that belong to one clause or subclause."""
+
+    clause: str | None
+    start_line: int
+    end_line: int
+    text: str
+    tables: tuple[HtmlTable, ...]
 
 
 class BuildDisposition(StrEnum):
@@ -433,7 +454,7 @@ def build_structural_chunks(
     standard_name: str,
     config: ChunkingConfig | None = None,
 ) -> list[IndexChunk]:
-    """Chunk by heading and table boundaries while repeating context."""
+    """Chunk one subclause at a time and repeat section context."""
 
     active_config = config or ChunkingConfig()
     chunks: list[IndexChunk] = []
@@ -444,48 +465,56 @@ def build_structural_chunks(
             for table in document.tables
             if _table_in_section(table, section)
         ]
-        body = _section_without_tables(section, tables, lines)
         heading_path = (
             section.heading.path
             if section.heading is not None
             else (standard_name,)
         )
         section_name = " > ".join(heading_path)
-        clause = _clause(heading_path[-1])
-        for text, start_line, end_line in _split_text_section(
-            body,
-            section.source.start_line,
-            active_config,
+        parent_clause = (
+            _clause(heading_path[-1])
+            if section.heading is not None
+            else None
+        )
+        for block in _subclause_blocks(
+            section,
+            tables,
+            lines,
+            parent_clause,
         ):
-            chunks.append(
-                _make_chunk(
-                    standard_id,
-                    standard_name,
-                    section_name,
-                    clause,
-                    text,
-                    start_line,
-                    end_line,
-                    "text",
-                )
-            )
-        for table in tables:
-            for table_text in _split_table(
-                table,
-                active_config.table_max_chars,
+            for text, start_line, end_line in _text_parts(
+                block,
+                active_config,
             ):
                 chunks.append(
                     _make_chunk(
                         standard_id,
                         standard_name,
                         section_name,
-                        clause,
-                        table_text,
-                        table.source.start_line,
-                        table.source.end_line,
-                        "table",
+                        block.clause,
+                        text,
+                        start_line,
+                        end_line,
+                        "text",
                     )
                 )
+            for table in block.tables:
+                for table_text in _split_table(
+                    table,
+                    active_config.table_max_chars,
+                ):
+                    chunks.append(
+                        _make_chunk(
+                            standard_id,
+                            standard_name,
+                            section_name,
+                            block.clause,
+                            table_text,
+                            table.source.start_line,
+                            table.source.end_line,
+                            "table",
+                        )
+                    )
     return chunks
 
 
@@ -644,29 +673,220 @@ def _split_table(table: HtmlTable, max_chars: int) -> list[str]:
     return groups
 
 
-def _section_without_tables(
+def _subclause_number(line: str) -> str | None:
+    """Return a numbered clause that must open its own chunk.
+
+    A trailing dot marks a clause such as ``7.1.`` or ``7.1.1.``.
+    A number with two or more dots is also a clause. A decimal
+    such as ``2.5 МПа`` is left inside the current chunk.
+    """
+
+    match = _SUBCLAUSE_LINE.match(line)
+    if match is None:
+        return None
+    number = match.group(1)
+    has_trailing_dot = match.group(2) is not None
+    if not has_trailing_dot and number.count(".") < 2:
+        return None
+    return number
+
+
+def _subclause_blocks(
     section: DocumentSection,
     tables: Sequence[HtmlTable],
     lines: Sequence[str],
-) -> str:
-    if not tables:
-        return section.text
+    parent_clause: str | None,
+) -> list[_ClauseBlock]:
+    """Split a section so each numbered subclause stays intact."""
+
+    if not section.text.strip():
+        if not tables:
+            return []
+        return [
+            _ClauseBlock(
+                clause=parent_clause,
+                start_line=section.source.start_line,
+                end_line=section.source.end_line,
+                text="",
+                tables=tuple(tables),
+            )
+        ]
+
     excluded = {
-        line
+        line_no
         for table in tables
-        for line in range(
+        for line_no in range(
             table.source.start_line,
             table.source.end_line + 1,
         )
     }
-    return "\n".join(
-        lines[line - 1]
-        for line in range(
-            section.source.start_line,
-            section.source.end_line + 1,
+    start = section.source.start_line
+    end = section.source.end_line
+    cuts: list[tuple[int, str | None]] = [(start, parent_clause)]
+    for line_no in range(start, end + 1):
+        if line_no in excluded or line_no > len(lines):
+            continue
+        number = _subclause_number(lines[line_no - 1])
+        if number is None:
+            continue
+        if line_no == start:
+            cuts[0] = (start, number)
+        else:
+            cuts.append((line_no, number))
+
+    blocks: list[_ClauseBlock] = []
+    for index, (cut, clause) in enumerate(cuts):
+        next_cut = cuts[index + 1][0] if index + 1 < len(cuts) else end + 1
+        block_lines: list[str] = []
+        first_content: int | None = None
+        last_content: int | None = None
+        for line_no in range(cut, min(next_cut, end + 1)):
+            if line_no in excluded or line_no > len(lines):
+                continue
+            line = lines[line_no - 1]
+            if line.strip():
+                if first_content is None:
+                    first_content = line_no
+                last_content = line_no
+            if first_content is not None:
+                block_lines.append(line)
+        text = "\n".join(block_lines).strip()
+        owned = tuple(
+            table
+            for table in tables
+            if cut <= table.source.start_line < next_cut
         )
-        if line not in excluded
-    ).strip()
+        if not text and not owned:
+            continue
+        blocks.append(
+            _ClauseBlock(
+                clause=clause,
+                start_line=first_content if first_content is not None else cut,
+                end_line=(
+                    last_content
+                    if last_content is not None
+                    else next_cut - 1
+                ),
+                text=text,
+                tables=owned,
+            )
+        )
+    return blocks
+
+
+def _is_page_furniture(line: str) -> bool:
+    """Return whether a line is only a page rule or a page label."""
+
+    return bool(_DASH_RULE.match(line) or _PAGE_LABEL.match(line))
+
+
+def _page_break_end(lines: Sequence[str], index: int) -> int | None:
+    """Return the index after a page break that starts at index."""
+
+    if index >= len(lines):
+        return None
+    opening = lines[index]
+    if opening.strip() and not _is_page_furniture(opening):
+        return None
+    cursor = index
+    saw_label = False
+    while cursor < len(lines):
+        current = lines[cursor]
+        if not current.strip() or _DASH_RULE.match(current):
+            cursor += 1
+            continue
+        if _PAGE_LABEL.match(current):
+            saw_label = True
+            cursor += 1
+            continue
+        break
+    if not saw_label:
+        return None
+    return cursor
+
+
+def _join_page_breaks(text: str) -> tuple[str, bool]:
+    """Drop page markers and stitch the sentence they interrupted.
+
+    The join uses a non-breaking space so a later size split cannot
+    fall between the two halves of the same sentence.
+    """
+
+    lines = text.split("\n")
+    merged: list[str] = []
+    crossed = False
+    index = 0
+    while index < len(lines):
+        end = _page_break_end(lines, index)
+        if end is None:
+            merged.append(lines[index])
+            index += 1
+            continue
+        crossed = True
+        while merged and not merged[-1].strip():
+            merged.pop()
+        index = end
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+        if index >= len(lines):
+            break
+        continuation = lines[index].strip()
+        if merged:
+            merged[-1] = (
+                f"{merged[-1].rstrip()}{_PAGE_JOIN}{continuation}"
+            )
+        else:
+            merged.append(continuation)
+        index += 1
+    return "\n".join(merged).strip(), crossed
+
+
+def _restore_page_join(text: str) -> str:
+    return text.replace(_PAGE_JOIN, " ")
+
+
+def _text_parts(
+    block: _ClauseBlock,
+    config: ChunkingConfig,
+) -> list[tuple[str, int, int]]:
+    """Split one subclause only when it exceeds the size limit.
+
+    A page break is not a chunk boundary. Until the joined text
+    exceeds two size limits, that subclause stays one chunk.
+    """
+
+    if not block.text:
+        return []
+    joined, crossed = _join_page_breaks(block.text)
+    if not joined:
+        return []
+    if crossed and len(joined) <= config.max_chars * 2:
+        return [
+            (
+                _restore_page_join(joined),
+                block.start_line,
+                block.end_line,
+            )
+        ]
+    parts = _split_text_section(
+        joined,
+        block.start_line,
+        config,
+    )
+    if len(parts) <= 1:
+        return [
+            (
+                _restore_page_join(joined),
+                block.start_line,
+                block.end_line,
+            )
+        ]
+    clamped: list[tuple[str, int, int]] = []
+    for text, start_line, end_line in parts:
+        start = min(max(start_line, block.start_line), block.end_line)
+        end = min(max(end_line, start), block.end_line)
+        clamped.append((_restore_page_join(text), start, end))
+    return clamped
 
 
 def _table_in_section(

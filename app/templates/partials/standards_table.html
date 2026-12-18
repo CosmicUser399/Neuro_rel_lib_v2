@@ -1,8 +1,12 @@
 <div
     class="card"
+    {% if standards|selectattr("is_processing")|list %}
+    data-stable-poll
+    data-state="{{ standards_state }}"
     hx-get="/standards/table"
     hx-trigger="every 3s"
-    hx-swap="outerHTML">
+    hx-swap="outerHTML"
+    {% endif %}>
     <div class="row spread">
         <h2>Корпус</h2>
         <span class="muted">{{ standards|length }} документ(ов)</span>
@@ -12,33 +16,59 @@
         <thead>
             <tr>
                 <th>Название</th>
-                <th>Состояние</th>
-                <th>Ошибка</th>
-                <th>Индекс</th>
+                <th>Загрузка</th>
+                <th>Индексация</th>
+                <th>Действия</th>
             </tr>
         </thead>
         <tbody>
         {% for standard in standards %}
-            <tr>
+            <tr{% if standard.error_message %} class="has-error"{% endif %}>
                 <td>
-                    <strong>{{ standard.name }}</strong><br>
-                    <span class="muted">{{ standard.source_filename }}</span>
+                    <strong>{{ standard.name }}</strong>
                 </td>
-                <td>
-                    <span class="status">{{ standard.status }}</span>
+                <td class="center">
+                    <span class="field-label">Загрузка</span>
+                    <span class="status status-{{ standard.load_state }}">
+                        {{ standard.load_status }}
+                    </span>
                 </td>
-                <td>{{ standard.error_message or "—" }}</td>
-                <td>
-                    <form
-                        hx-post="/standards/{{ standard.id }}/index"
-                        hx-target="#standards-workspace"
-                        hx-disabled-elt="button">
-                        <input type="hidden" name="action" value="build">
-                        <button type="submit">Построить</button>
-                        <span class="loading">Индексация…</span>
-                    </form>
+                <td class="center">
+                    <span class="field-label">Индексация</span>
+                    <span class="status status-{{ standard.index_state }}">
+                        {{ standard.index_status }}
+                    </span>
+                </td>
+                <td class="center">
+                    <span class="field-label">Действия</span>
+                    <div class="row actions">
+                        <form
+                            hx-post="/standards/{{ standard.id }}/index"
+                            hx-target="#standards-workspace"
+                            hx-disabled-elt="button">
+                            <input type="hidden" name="action" value="build">
+                            <button type="submit">Построить индекс</button>
+                            <span class="loading">Индексация…</span>
+                        </form>
+                        <button
+                            class="danger"
+                            type="button"
+                            hx-post="/standards/{{ standard.id }}/delete"
+                            hx-target="#standards-workspace"
+                            hx-confirm="Удалить стандарт и связанные файлы?"
+                            hx-disabled-elt="this">
+                            Удалить
+                        </button>
+                    </div>
                 </td>
             </tr>
+            {% if standard.error_message %}
+            <tr class="error-row">
+                <td class="standard-error" colspan="4">
+                    {{ standard.error_message }}
+                </td>
+            </tr>
+            {% endif %}
         {% endfor %}
         </tbody>
     </table>

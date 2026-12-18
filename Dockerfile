@@ -1,22 +1,41 @@
 FROM python:3.11-slim
 
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /bin/
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON=/usr/local/bin/python \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/opt/venv/bin:$PATH" \
+    PYTHONPATH=/app
 
 WORKDIR /app
 
 RUN addgroup --system app \
     && adduser --system --ingroup app app \
     && mkdir -p /data \
-    && chown app:app /data
+    && chown app:app /data \
+    && uv venv /opt/venv
 
-COPY pyproject.toml README.md ./
+# Third-party deps only. Application source is copied later,
+# so code edits do not reinstall faiss, langchain, or numpy.
+COPY pyproject.toml ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv pip compile pyproject.toml \
+        --python-version 3.11 \
+        --only-binary :all: \
+        -o /tmp/requirements.txt \
+    && uv pip install \
+        --python /opt/venv/bin/python \
+        --only-binary :all: \
+        -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
+
 COPY alembic.ini ./
 COPY alembic ./alembic
 COPY app ./app
-
-RUN python -m pip install .
 
 USER app
 

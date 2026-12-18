@@ -97,11 +97,55 @@
             text-align: left;
             vertical-align: top;
         }
+        th,
+        td.center {
+            text-align: center;
+        }
         .status {
             border-radius: 2rem;
             background: #e8edf7;
             display: inline-block;
             padding: .25rem .6rem;
+        }
+        .status-ok {
+            background: #e5f6ea;
+            color: #146c2e;
+        }
+        .status-progress {
+            background: #e8edf7;
+            color: #1d4ed8;
+        }
+        .status-error {
+            background: #fde8e6;
+            color: #b42318;
+        }
+        .status-stale {
+            background: #fff6e5;
+            color: #92400e;
+        }
+        .status-idle {
+            background: #eef1f6;
+            color: #526078;
+        }
+        .field-label {
+            display: none;
+        }
+        .actions {
+            flex-wrap: nowrap;
+            justify-content: center;
+        }
+        .actions form {
+            margin: 0;
+        }
+        tr.has-error td {
+            border-bottom: 0;
+            padding-bottom: .2rem;
+        }
+        .standard-error {
+            color: #b42318;
+            font-size: .8rem;
+            padding-top: 0;
+            text-align: left;
         }
         .notice {
             border-left: .3rem solid #2457d6;
@@ -132,7 +176,7 @@
         .muted {
             color: #647087;
         }
-        .htmx-request .loading {
+        form.htmx-request .loading {
             display: inline;
         }
         .loading {
@@ -152,6 +196,18 @@
             tr {
                 border-bottom: 1px solid #e4e8f0;
                 padding: .75rem 0;
+            }
+            tr.has-error {
+                border-bottom: 0;
+                padding-bottom: 0;
+            }
+            tr.error-row {
+                padding-top: 0;
+            }
+            .field-label {
+                display: block;
+                font-size: .8rem;
+                margin-bottom: .2rem;
             }
         }
     </style>

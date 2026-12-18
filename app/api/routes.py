@@ -216,6 +216,22 @@ def build_standard_index(
     )
 
 
+@router.delete("/standards/{standard_id}", status_code=204)
+def delete_standard(
+    standard_id: str,
+    session: DatabaseSession,
+) -> None:
+    """Delete a standard and its stored files."""
+
+    try:
+        StandardsService(session, get_settings()).delete(standard_id)
+    except StandardNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Standard not found.",
+        ) from error
+
+
 @router.post(
     "/chats",
     response_model=ChatSummaryResponse,

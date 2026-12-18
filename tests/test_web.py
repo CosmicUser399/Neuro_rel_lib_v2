@@ -1,6 +1,9 @@
 """Integration tests for REST chat contracts and HTMX pages."""
 
 from collections.abc import Generator
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,9 +11,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
+from app.core.config import Settings
 from app.db.base import Base
 from app.db.session import get_session
 from app.main import app
+from app.web.routes import _standard_row, templates
 
 
 @pytest.fixture
@@ -43,6 +48,291 @@ def test_standards_page_renders_upload_workspace(
     assert "Инженерные стандарты" in response.text
     assert 'hx-post="/standards/upload"' in response.text
     assert "Стандарты ещё не загружены" in response.text
+    assert 'hx-trigger="every 3s"' not in response.text
+    assert "form.htmx-request .loading" in response.text
+    assert "data-stable-poll" in response.text
+
+
+def test_standards_table_polls_only_while_processing() -> None:
+    template = templates.env.get_template("partials/standards_table.html")
+    ready = SimpleNamespace(
+        id="standard-1",
+        name="ГОСТ",
+        source_filename="gost.md",
+        error_message=None,
+        load_status="Загружен",
+        load_state="ok",
+        index_status="Не индексирован",
+        index_state="idle",
+        is_processing=False,
+    )
+    processing = SimpleNamespace(
+        id="standard-1",
+        name="ГОСТ",
+        source_filename="gost.md",
+        error_message=None,
+        load_status="Загружен",
+        load_state="ok",
+        index_status="Индексируется",
+        index_state="progress",
+        is_processing=True,
+    )
+
+    idle = template.render(
+        standards=[ready],
+        standards_state="ready-state",
+    )
+    active = template.render(
+        standards=[processing],
+        standards_state="processing-state",
+    )
+
+    assert 'hx-trigger="every 3s"' not in idle
+    assert "Загружен" in idle
+    assert "Не индексирован" in idle
+    assert "gost.md" not in idle
+    assert "<th>Ошибка</th>" not in idle
+    assert "<th>Действия</th>" in idle
+    assert idle.count('class="center"') == 3
+    assert 'hx-trigger="every 3s"' in active
+    assert "Индексируется" in active
+    assert 'data-state="processing-state"' in active
+
+    failed = SimpleNamespace(
+        id="standard-2",
+        name="ГОСТ",
+        source_filename="gost.md",
+        error_message="Не удалось прочитать файл.",
+        load_status="Ошибка",
+        load_state="error",
+        index_status="Не индексирован",
+        index_state="idle",
+        is_processing=False,
+    )
+    broken = template.render(
+        standards=[failed],
+        standards_state="failed-state",
+    )
+
+    assert "Не удалось прочитать файл." in broken
+    assert 'class="standard-error"' in broken
+    assert 'colspan="4"' in broken
+    assert "gost.md" not in broken
+
+
+def _row(
+    status: str,
+    builds: list[SimpleNamespace] | None = None,
+) -> SimpleNamespace:
+    """Build a standard-shaped object for status labels."""
+
+    return SimpleNamespace(
+        id="standard-1",
+        name="ГОСТ",
+        source_filename="gost.md",
+        status=status,
+        error_message=None,
+        index_builds=builds or [],
+    )
+
+
+def _build(
+    status: str,
+    stamp: datetime,
+    build_id: str,
+) -> SimpleNamespace:
+    """Build an index-record shaped object."""
+
+    return SimpleNamespace(
+        id=build_id,
+        status=status,
+        created_at=stamp,
+    )
+
+
+def test_standard_row_splits_load_and_index_status() -> None:
+    loaded = _standard_row(_row("ready"))
+    preparing = _standard_row(_row("processing"))
+    rejected = _standard_row(_row("failed"))
+    indexing = _standard_row(
+        _row(
+            "processing",
+            [
+                _build(
+                    "processing",
+                    datetime(2026, 1, 2, tzinfo=UTC),
+                    "b2",
+                )
+            ],
+        )
+    )
+    indexed = _standard_row(
+        _row(
+            "ready",
+            [
+                _build(
+                    "failed",
+                    datetime(2026, 1, 1, tzinfo=UTC),
+                    "b1",
+                ),
+                _build(
+                    "ready",
+                    datetime(2026, 1, 2, tzinfo=UTC),
+                    "b2",
+                ),
+            ],
+        )
+    )
+    index_failed = _standard_row(
+        _row(
+            "failed",
+            [
+                _build(
+                    "failed",
+                    datetime(2026, 1, 2, tzinfo=UTC),
+                    "b2",
+                )
+            ],
+        )
+    )
+    stale = _standard_row(
+        _row(
+            "stale",
+            [
+                _build(
+                    "stale",
+                    datetime(2026, 1, 2, tzinfo=UTC),
+                    "b2",
+                )
+            ],
+        )
+    )
+
+    assert (loaded.load_status, loaded.index_status) == (
+        "Загружен",
+        "Не индексирован",
+    )
+    assert loaded.is_processing is False
+    assert preparing.load_status == "Обрабатывается"
+    assert preparing.is_processing is True
+    assert rejected.load_status == "Ошибка"
+    assert (indexing.load_status, indexing.index_status) == (
+        "Загружен",
+        "Индексируется",
+    )
+    assert indexing.is_processing is True
+    assert indexed.index_status == "Проиндексирован"
+    assert (index_failed.load_status, index_failed.index_status) == (
+        "Загружен",
+        "Ошибка",
+    )
+    assert (stale.load_status, stale.index_status) == (
+        "Загружен",
+        "Устарел",
+    )
+
+
+def _use_storage(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> Settings:
+    """Point standard routes at an isolated data directory."""
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        database_url="sqlite://",
+        openai_api_key=None,
+    )
+    monkeypatch.setattr("app.web.routes.get_settings", lambda: settings)
+    monkeypatch.setattr("app.api.routes.get_settings", lambda: settings)
+    return settings
+
+
+def _upload_standard(client: TestClient, filename: str, body: bytes) -> str:
+    """Upload one Markdown file and return its standard id."""
+
+    response = client.post(
+        "/standards/upload",
+        files={"document": (filename, body, "text/markdown")},
+    )
+    assert response.status_code == 200
+    standards = client.get("/api/standards").json()
+    matched = [
+        item
+        for item in standards
+        if item["source_filename"] == filename
+    ]
+    assert len(matched) == 1
+    return str(matched[0]["id"])
+
+
+def test_standards_page_deletes_standard_files(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_storage(monkeypatch, tmp_path)
+    standard_id = _upload_standard(client, "ГОСТ.md", "# ГОСТ\n".encode())
+    kept_id = _upload_standard(
+        client,
+        "Оставить.md",
+        "# Оставить\n".encode(),
+    )
+    index_dir = tmp_path / "indexes" / standard_id
+    index_dir.mkdir(parents=True)
+    (index_dir / "manifest.json").write_text("{}\n", encoding="utf-8")
+    temporary = tmp_path / "indexes" / f".{standard_id}.build"
+    temporary.mkdir()
+    (temporary / "part.bin").write_bytes(b"idx")
+
+    page = client.get("/standards")
+    assert page.status_code == 200
+    assert f'/standards/{standard_id}/delete' in page.text
+    assert "Построить индекс" in page.text
+    assert "Удалить" in page.text
+    assert "Загружен" in page.text
+    assert "Не индексирован" in page.text
+    assert "ready" not in page.text
+    assert 'hx-trigger="every 3s"' not in page.text
+
+    deleted = client.post(f"/standards/{standard_id}/delete")
+    assert deleted.status_code == 200
+    assert "Стандарт «ГОСТ» удалён." in deleted.text
+    assert "Оставить" in deleted.text
+    assert "ГОСТ.md" not in deleted.text
+    assert client.get("/api/standards").json()[0]["id"] == kept_id
+    assert not (tmp_path / "documents" / standard_id).exists()
+    assert not (tmp_path / "artifacts" / standard_id).exists()
+    assert not index_dir.exists()
+    assert not temporary.exists()
+    assert (tmp_path / "documents" / kept_id).is_dir()
+    assert client.post(
+        f"/standards/{standard_id}/delete"
+    ).status_code == 404
+
+
+def test_api_deletes_standard(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_storage(monkeypatch, tmp_path)
+    standard_id = _upload_standard(
+        client,
+        "ГОСТ.md",
+        "# ГОСТ\n".encode(),
+    )
+
+    deleted = client.delete(f"/api/standards/{standard_id}")
+
+    assert deleted.status_code == 204
+    assert client.get("/api/standards").json() == []
+    assert not (tmp_path / "documents" / standard_id).exists()
+    assert not (tmp_path / "artifacts" / standard_id).exists()
+    assert client.delete(
+        f"/api/standards/{standard_id}"
+    ).status_code == 404
 
 
 def test_chat_rest_contract_and_history_page(

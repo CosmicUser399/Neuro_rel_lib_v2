@@ -2,6 +2,8 @@ services:
     app:
         build:
             context: .
+            dockerfile: Dockerfile
+            pull: false
         environment:
             APP_DATA_DIR: /data
             APP_DATABASE_URL: sqlite:////data/app.db

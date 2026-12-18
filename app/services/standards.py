@@ -147,14 +147,16 @@ class StandardsService:
             document = self._loader.load(source)
             artifacts = build_artifacts(document, self._enricher)
             base_name = Path(standard.source_filename).stem
+            keywords_name = f"{base_name}_keywords.txt"
+            contents_name = f"{base_name}_contents.txt"
             self._storage.write_artifact(
                 standard.id,
-                f"{base_name}_keywords.txt",
+                keywords_name,
                 artifacts.keywords,
             )
             self._storage.write_artifact(
                 standard.id,
-                f"{base_name}_contents.txt",
+                contents_name,
                 artifacts.contents,
             )
             standard.status = ProcessingStatus.READY
@@ -170,6 +172,24 @@ class StandardsService:
             raise IngestionFailedError(
                 f"Could not prepare standard {standard_id}."
             ) from error
+
+    def delete(self, standard_id: str) -> str:
+        """Remove one standard, its rows, and its stored files."""
+
+        standard = self._session.get(Standard, standard_id)
+        if standard is None:
+            raise StandardNotFoundError(standard_id)
+        name = standard.name
+        self._storage.remove_standard(standard.id)
+        for citation in list(standard.citations):
+            self._session.delete(citation)
+        self._session.delete(standard)
+        try:
+            self._session.commit()
+        except Exception:
+            self._session.rollback()
+            raise
+        return name
 
     def upload_and_prepare(
         self,

@@ -112,6 +112,259 @@ def test_structural_chunks_keep_context_and_separate_tables() -> None:
     assert "Item | Load" in chunks[1].text
 
 
+def test_each_subclause_becomes_its_own_chunk() -> None:
+    document = parse_markdown(
+        "# Часть II\n\n"
+        "## 7.1. Техническое обслуживание\n\n"
+        "7.1.1. Техническое обслуживание для всех видов "
+        "электрических машин.\n\n"
+        "7.1.2. При ТО производятся следующие работы:\n"
+        "* подтяжка контактов и креплений;\n"
+        "* смена щеток.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Ящура",
+        ChunkingConfig(
+            max_chars=1800,
+            overlap_chars=200,
+            table_max_chars=1200,
+        ),
+    )
+
+    assert [chunk.clause for chunk in chunks] == ["7.1.1", "7.1.2"]
+    assert [chunk.kind for chunk in chunks] == ["text", "text"]
+    assert chunks[0].section == (
+        "Часть II > 7.1. Техническое обслуживание"
+    )
+    assert "7.1.2." not in chunks[0].text
+    assert "7.1.1." not in chunks[1].text
+    assert "* смена щеток." in chunks[1].text
+    assert chunks[0].source_end_line < chunks[1].source_start_line
+
+
+def test_nested_subclauses_are_not_merged() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "7.1.2. Общие работы раздела.\n\n"
+        "7.1.2.1. Первая операция.\n\n"
+        "7.1.2.2. Вторая операция.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == [
+        "7.1.2",
+        "7.1.2.1",
+        "7.1.2.2",
+    ]
+    assert "7.1.2.1." not in chunks[0].text
+    assert "Первая операция." not in chunks[2].text
+
+
+def test_preamble_stays_apart_from_the_first_subclause() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "Общие положения раздела.\n\n"
+        "7.1.1. Первый подпункт.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == ["7.1", "7.1.1"]
+    assert "Первый подпункт." not in chunks[0].text
+    assert "Общие положения" not in chunks[1].text
+
+
+def test_large_subclause_splits_without_the_next_one() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        f"7.1.1. {'А' * 500}\n\n"
+        "7.1.2. Короткий подпункт.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(
+            max_chars=200,
+            overlap_chars=20,
+            table_max_chars=200,
+        ),
+    )
+
+    clauses = [chunk.clause for chunk in chunks]
+    assert clauses[-1] == "7.1.2"
+    assert clauses.count("7.1.2") == 1
+    assert clauses.count("7.1.1") >= 2
+    assert all(
+        "7.1.2." not in chunk.text
+        for chunk in chunks
+        if chunk.clause == "7.1.1"
+    )
+    assert "А" not in chunks[-1].text
+
+
+def test_decimal_value_does_not_start_a_subclause() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "7.1.1. Норма составляет:\n"
+        "2.5 МПа для корпуса.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].clause == "7.1.1"
+    assert "2.5 МПа" in chunks[0].text
+
+
+def test_page_break_does_not_split_a_subclause() -> None:
+    filler = "Примечание остается в том же пункте. " * 12
+    document = parse_markdown(
+        "## Таблица 2\n\n"
+        "4. Правило применяется с учетом следующих особенностей:\n\n"
+        f"{filler}\n\n"
+        "2. суммарное количество опасных веществ находится "
+        "в линейных частях\n\n"
+        "----\n"
+        "*Страница 33*\n\n"
+        "присоединенных трубопроводов учитывается до узлов "
+        "арматуры.\n\n"
+        "(Пункт 4 дополнительно включен Федеральным законом "
+        "N 534-ФЗ)\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "116-ФЗ",
+        ChunkingConfig(
+            max_chars=700,
+            overlap_chars=40,
+            table_max_chars=200,
+        ),
+    )
+
+    assert len(chunks) == 1
+    assert chunks[0].clause is None
+    assert "Страница 33" not in chunks[0].text
+    assert "----" not in chunks[0].text
+    assert (
+        "в линейных частях присоединенных трубопроводов"
+        in chunks[0].text
+    )
+    assert "N 534-ФЗ" in chunks[0].text
+    assert chunks[0].source_start_line < chunks[0].source_end_line
+
+
+def test_page_break_does_not_merge_the_next_subclause() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "7.1.1. Текст обрывается на линейных частях\n\n"
+        "----\n"
+        "*Страница 33*\n\n"
+        "и продолжается на следующей странице.\n\n"
+        "7.1.2. Следующий подпункт.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    assert [chunk.clause for chunk in chunks] == ["7.1.1", "7.1.2"]
+    assert (
+        "линейных частях и продолжается на следующей странице."
+        in chunks[0].text
+    )
+    assert "7.1.2." not in chunks[0].text
+    assert "Страница 33" not in chunks[0].text
+
+
+def test_long_page_break_stays_inside_one_part() -> None:
+    document = parse_markdown(
+        "## 7.1. Обслуживание\n\n"
+        "7.1.1. Начало подпункта.\n\n"
+        f"{'Абзац остается целиком. ' * 40}\n\n"
+        "Фрагмент обрывается на линейных частях\n\n"
+        "----\n"
+        "*Страница 12*\n\n"
+        "присоединенных трубопроводов и заканчивается здесь.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(
+            max_chars=300,
+            overlap_chars=0,
+            table_max_chars=200,
+        ),
+    )
+
+    assert len(chunks) > 1
+    assert all(chunk.clause == "7.1.1" for chunk in chunks)
+    carriers = [
+        chunk
+        for chunk in chunks
+        if "присоединенных трубопроводов" in chunk.text
+    ]
+    assert len(carriers) == 1
+    assert "линейных частях" in carriers[0].text
+    assert "Страница 12" not in carriers[0].text
+
+
+def test_table_keeps_the_subclause_that_contains_it() -> None:
+    document = parse_markdown(
+        "## 4.2. Loads\n\n"
+        "4.2.1. Before table.\n\n"
+        "<table><tr><th>Item</th><th>Load</th></tr>"
+        "<tr><td>A</td><td>12</td></tr></table>\n\n"
+        "4.2.2. After table.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(
+            max_chars=300,
+            overlap_chars=20,
+            table_max_chars=200,
+        ),
+    )
+
+    assert [(chunk.kind, chunk.clause) for chunk in chunks] == [
+        ("text", "4.2.1"),
+        ("table", "4.2.1"),
+        ("text", "4.2.2"),
+    ]
+    assert "Item | Load" in chunks[1].text
+    assert "<table>" not in chunks[0].text
+
+
 def test_build_requires_confirmation_and_overwrites_atomically(
     indexing_parts: tuple[
         IndexingService,

@@ -21,4 +21,27 @@
 <section id="standards-workspace">
     {% include "partials/standards_workspace.html" %}
 </section>
+<script>
+document.addEventListener("htmx:beforeSwap", function (event) {
+    var target = event.detail.target;
+    if (!target || !target.hasAttribute("data-stable-poll")) {
+        return;
+    }
+    var response = event.detail.serverResponse || "";
+    if (!response && event.detail.xhr) {
+        response = event.detail.xhr.responseText || "";
+    }
+    var marker = 'data-state="';
+    var start = response.indexOf(marker);
+    if (start < 0) {
+        return;
+    }
+    start += marker.length;
+    var end = response.indexOf('"', start);
+    var nextState = response.slice(start, end);
+    if (nextState === target.getAttribute("data-state")) {
+        event.detail.shouldSwap = false;
+    }
+});
+</script>
 {% endblock %}

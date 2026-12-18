@@ -1,5 +1,7 @@
 """Jinja2 and HTMX routes for the browser interface."""
 
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 
@@ -15,10 +17,10 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import get_settings
-from app.db.models import Chat, Standard
+from app.db.models import Chat, IndexBuild, ProcessingStatus, Standard
 from app.db.session import get_session
 from app.services.chats import (
     ChatNotFoundError,
@@ -66,12 +68,133 @@ def _title_message(error: TitleValidationError) -> str:
     return "Название не длиннее 255 символов."
 
 
+@dataclass(frozen=True, slots=True)
+class _StandardRow:
+    """Load and index badges shown for one standard."""
+
+    id: str
+    name: str
+    source_filename: str
+    error_message: str | None
+    load_status: str
+    load_state: str
+    index_status: str
+    index_state: str
+    is_processing: bool
+
+
+_LOAD_LABELS: dict[str, tuple[str, str]] = {
+    ProcessingStatus.UPLOADED: ("ok", "Загружен"),
+    ProcessingStatus.PROCESSING: ("progress", "Обрабатывается"),
+    ProcessingStatus.READY: ("ok", "Загружен"),
+    ProcessingStatus.FAILED: ("error", "Ошибка"),
+    ProcessingStatus.STALE: ("ok", "Загружен"),
+}
+
+_INDEX_LABELS: dict[str, tuple[str, str]] = {
+    ProcessingStatus.PROCESSING: ("progress", "Индексируется"),
+    ProcessingStatus.READY: ("ok", "Проиндексирован"),
+    ProcessingStatus.FAILED: ("error", "Ошибка"),
+    ProcessingStatus.STALE: ("stale", "Устарел"),
+}
+
+
 def _standards(session: Session) -> list[Standard]:
     return list(
         session.scalars(
-            select(Standard).order_by(Standard.created_at.desc())
+            select(Standard)
+            .options(selectinload(Standard.index_builds))
+            .order_by(Standard.created_at.desc())
         )
     )
+
+
+def _latest_build(standard: Standard) -> IndexBuild | None:
+    """Return the newest index build for a standard."""
+
+    builds = list(standard.index_builds)
+    if not builds:
+        return None
+    return max(builds, key=lambda item: (item.created_at, item.id))
+
+
+def _load_view(
+    standard: Standard,
+    build: IndexBuild | None,
+) -> tuple[str, str]:
+    """Return the document load badge, apart from indexing."""
+
+    status = standard.status
+    covered_by_index = build is not None and (
+        (
+            status == ProcessingStatus.PROCESSING
+            and build.status == ProcessingStatus.PROCESSING
+        )
+        or (
+            status == ProcessingStatus.FAILED
+            and build.status == ProcessingStatus.FAILED
+        )
+        or status == ProcessingStatus.STALE
+    )
+    if covered_by_index:
+        return "ok", "Загружен"
+    return _LOAD_LABELS.get(status, ("idle", status))
+
+
+def _index_view(build: IndexBuild | None) -> tuple[str, str]:
+    """Return the static index badge for the latest build."""
+
+    if build is None:
+        return "idle", "Не индексирован"
+    return _INDEX_LABELS.get(build.status, ("idle", build.status))
+
+
+def _standard_row(standard: Standard) -> _StandardRow:
+    """Map one standard to the two statuses shown in the table."""
+
+    build = _latest_build(standard)
+    load_state, load_status = _load_view(standard, build)
+    index_state, index_status = _index_view(build)
+    return _StandardRow(
+        id=standard.id,
+        name=standard.name,
+        source_filename=standard.source_filename,
+        error_message=standard.error_message,
+        load_status=load_status,
+        load_state=load_state,
+        index_status=index_status,
+        index_state=index_state,
+        is_processing=load_state == "progress" or index_state == "progress",
+    )
+
+
+def _standards_state(rows: list[_StandardRow]) -> str:
+    """Return a fingerprint of the visible standard rows."""
+
+    payload = "\n".join(
+        "\t".join(
+            (
+                row.id,
+                row.name,
+                row.source_filename,
+                row.load_status,
+                row.index_status,
+                row.error_message or "",
+            )
+        )
+        for row in rows
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _workspace(session: Session) -> dict[str, object]:
+    """Return the standards shown by the polling table."""
+
+    rows = [_standard_row(item) for item in _standards(session)]
+    return {
+        "standards": rows,
+        "standards_state": _standards_state(rows),
+    }
 
 
 @router.get("/", include_in_schema=False)
@@ -91,7 +214,7 @@ def standards_page(
     return templates.TemplateResponse(
         request,
         "standards.html",
-        {"standards": _standards(session)},
+        _workspace(session),
     )
 
 
@@ -105,7 +228,7 @@ def standards_table(
     return templates.TemplateResponse(
         request,
         "partials/standards_table.html",
-        {"standards": _standards(session)},
+        _workspace(session),
     )
 
 
@@ -140,7 +263,7 @@ async def upload_standard(
         request,
         "partials/standards_workspace.html",
         {
-            "standards": _standards(session),
+            **_workspace(session),
             "notice": message,
             "notice_level": level,
         },
@@ -191,9 +314,40 @@ def index_standard(
         request,
         "partials/standards_workspace.html",
         {
-            "standards": _standards(session),
+            **_workspace(session),
             "notice": message,
             "notice_level": level,
+        },
+    )
+
+
+@router.post(
+    "/standards/{standard_id}/delete",
+    response_class=HTMLResponse,
+)
+def delete_standard(
+    request: Request,
+    standard_id: str,
+    session: DatabaseSession,
+) -> Response:
+    """Delete one standard and refresh the workspace."""
+
+    try:
+        name = StandardsService(session, get_settings()).delete(
+            standard_id,
+        )
+    except StandardNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Standard not found.",
+        ) from error
+    return templates.TemplateResponse(
+        request,
+        "partials/standards_workspace.html",
+        {
+            **_workspace(session),
+            "notice": f"Стандарт «{name}» удалён.",
+            "notice_level": "success",
         },
     )
 
