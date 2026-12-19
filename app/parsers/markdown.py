@@ -32,12 +32,25 @@ class Heading:
 
 
 @dataclass(frozen=True, slots=True)
+class HtmlTableRow:
+    """One HTML table row with original markup and coordinates."""
+
+    cells: tuple[str, ...]
+    html: str
+    is_header: bool
+    source: SourceRange
+
+
+@dataclass(frozen=True, slots=True)
 class HtmlTable:
     """A normalized HTML table embedded in Markdown."""
 
     rows: tuple[tuple[str, ...], ...]
     text: str
     source: SourceRange
+    html: str = ""
+    caption: str | None = None
+    table_rows: tuple[HtmlTableRow, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,20 +73,39 @@ class ParsedMarkdown:
 
 
 @dataclass(slots=True)
-class _MutableTable:
+class _RawRow:
+    start_offset: int
     start_line: int
     start_column: int
-    rows: list[tuple[str, ...]]
-    current_row: list[str]
+    cells: list[str]
+    has_th: bool
+    in_thead: bool
+    html: str = ""
+    end_line: int = 0
+    end_column: int = 1
+
+
+@dataclass(slots=True)
+class _MutableTable:
+    start_offset: int
+    start_line: int
+    start_column: int
+    rows: list[_RawRow]
+    current_row: _RawRow | None = None
     cell_parts: list[str] | None = None
+    in_thead: bool = False
+    caption_start: int | None = None
+    caption_html: str | None = None
 
 
 class _TableParser(HTMLParser):
     """Extract tables while retaining HTML source locations."""
 
-    def __init__(self) -> None:
+    def __init__(self, source: str) -> None:
         super().__init__(convert_charrefs=True)
         self.tables: list[HtmlTable] = []
+        self._source = source
+        self._line_starts = _line_starts(source)
         self._active: _MutableTable | None = None
         self._nested_depth = 0
 
@@ -84,23 +116,38 @@ class _TableParser(HTMLParser):
     ) -> None:
         tag = tag.casefold()
         line, column = self.getpos()
+        offset = _source_offset(self._line_starts, line, column)
         if tag == "table":
             if self._active is None:
                 self._active = _MutableTable(
+                    start_offset=offset,
                     start_line=line,
                     start_column=column + 1,
                     rows=[],
-                    current_row=[],
                 )
             else:
                 self._nested_depth += 1
             return
         if self._active is None or self._nested_depth:
             return
-        if tag == "tr":
-            self._active.current_row = []
+        if tag == "thead":
+            self._active.in_thead = True
+        elif tag == "caption":
+            self._active.caption_start = offset
+        elif tag == "tr":
+            self._finish_row(offset, line, column + 1)
+            self._active.current_row = _RawRow(
+                start_offset=offset,
+                start_line=line,
+                start_column=column + 1,
+                cells=[],
+                has_th=False,
+                in_thead=self._active.in_thead,
+            )
         elif tag in {"td", "th"}:
             self._active.cell_parts = []
+            if tag == "th" and self._active.current_row is not None:
+                self._active.current_row.has_th = True
         elif tag == "br" and self._active.cell_parts is not None:
             self._active.cell_parts.append("\n")
 
@@ -116,6 +163,9 @@ class _TableParser(HTMLParser):
         tag = tag.casefold()
         if self._active is None:
             return
+        line, column = self.getpos()
+        offset = _source_offset(self._line_starts, line, column)
+        end_offset = _tag_end(self._source, offset)
         if tag == "table" and self._nested_depth:
             self._nested_depth -= 1
             return
@@ -125,14 +175,23 @@ class _TableParser(HTMLParser):
             value = " ".join(
                 "".join(self._active.cell_parts or []).split()
             )
-            self._active.current_row.append(value)
+            if self._active.current_row is not None:
+                self._active.current_row.cells.append(value)
             self._active.cell_parts = None
-        elif tag == "tr" and self._active.current_row:
-            self._active.rows.append(tuple(self._active.current_row))
-            self._active.current_row = []
+        elif tag == "tr":
+            self._finish_row(end_offset, line, column + 5)
+        elif tag == "thead":
+            self._finish_row(offset, line, column + 1)
+            self._active.in_thead = False
+        elif tag == "caption" and self._active.caption_start is not None:
+            start = self._active.caption_start
+            self._active.caption_html = self._source[start:end_offset]
+            self._active.caption_start = None
         elif tag == "table":
-            line, column = self.getpos()
-            rows = tuple(self._active.rows)
+            self._finish_row(offset, line, column + 1)
+            raw_rows = tuple(self._active.rows)
+            classified = _classify_rows(raw_rows)
+            rows = tuple(row.cells for row in classified)
             text = "\n".join(" | ".join(row) for row in rows)
             self.tables.append(
                 HtmlTable(
@@ -144,9 +203,33 @@ class _TableParser(HTMLParser):
                         start_column=self._active.start_column,
                         end_column=column + len("</table>") + 1,
                     ),
+                    html=self._source[
+                        self._active.start_offset:end_offset
+                    ],
+                    caption=self._active.caption_html,
+                    table_rows=classified,
                 )
             )
             self._active = None
+
+    def _finish_row(
+        self,
+        end_offset: int,
+        end_line: int,
+        end_column: int,
+    ) -> None:
+        if self._active is None or self._active.current_row is None:
+            return
+        row = self._active.current_row
+        if not row.cells and not row.html:
+            self._active.current_row = None
+            return
+        row.html = self._source[row.start_offset:end_offset].strip()
+        row.end_line = end_line
+        row.end_column = max(end_column, 1)
+        if row.cells:
+            self._active.rows.append(row)
+        self._active.current_row = None
 
 
 def parse_markdown(text: str) -> ParsedMarkdown:
@@ -155,7 +238,7 @@ def parse_markdown(text: str) -> ParsedMarkdown:
     lines = text.splitlines()
     headings = _parse_headings(lines)
     sections = _build_sections(lines, headings)
-    table_parser = _TableParser()
+    table_parser = _TableParser(text)
     table_parser.feed(text)
     table_parser.close()
     return ParsedMarkdown(
@@ -247,6 +330,70 @@ def _build_sections(
             content_end,
         )
     return sections
+
+
+def _line_starts(text: str) -> list[int]:
+    starts = [0]
+    for index, char in enumerate(text):
+        if char == "\n":
+            starts.append(index + 1)
+    return starts
+
+
+def _source_offset(
+    line_starts: list[int],
+    line: int,
+    column: int,
+) -> int:
+    if line < 1:
+        return 0
+    if line > len(line_starts):
+        return line_starts[-1] if line_starts else 0
+    return line_starts[line - 1] + max(column, 0)
+
+
+def _tag_end(source: str, start: int) -> int:
+    close = source.find(">", start)
+    if close < 0:
+        return len(source)
+    return close + 1
+
+
+def _classify_rows(
+    rows: tuple[_RawRow, ...],
+) -> tuple[HtmlTableRow, ...]:
+    header_flags = _header_flags(rows)
+    classified: list[HtmlTableRow] = []
+    for row, is_header in zip(rows, header_flags, strict=True):
+        classified.append(
+            HtmlTableRow(
+                cells=tuple(row.cells),
+                html=row.html,
+                is_header=is_header,
+                source=SourceRange(
+                    start_line=row.start_line,
+                    end_line=row.end_line or row.start_line,
+                    start_column=row.start_column,
+                    end_column=row.end_column,
+                ),
+            )
+        )
+    return tuple(classified)
+
+
+def _header_flags(rows: tuple[_RawRow, ...]) -> tuple[bool, ...]:
+    if not rows:
+        return ()
+    if any(row.in_thead for row in rows):
+        return tuple(row.in_thead for row in rows)
+    flags = [False] * len(rows)
+    index = 0
+    while index < len(rows) and rows[index].has_th:
+        flags[index] = True
+        index += 1
+    if index == 0:
+        flags[0] = True
+    return tuple(flags)
 
 
 def _append_section(

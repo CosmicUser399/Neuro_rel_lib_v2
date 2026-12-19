@@ -109,7 +109,12 @@ def test_structural_chunks_keep_context_and_separate_tables() -> None:
     )
     assert all(chunk.clause == "4.2" for chunk in chunks)
     assert "<table>" not in chunks[0].text
-    assert "Item | Load" in chunks[1].text
+    assert chunks[1].kind == "table"
+    assert "<table>" in chunks[1].text
+    assert "<th>Item</th>" in chunks[1].text
+    assert "<td>A</td>" in chunks[1].text
+    assert chunks[1].table_id is not None
+    assert chunks[1].source_start_line == chunks[1].source_end_line
 
 
 def test_each_subclause_becomes_its_own_chunk() -> None:
@@ -530,7 +535,8 @@ def test_table_keeps_the_subclause_that_contains_it() -> None:
         ("table", "4.2.1"),
         ("text", "4.2.2"),
     ]
-    assert "Item | Load" in chunks[1].text
+    assert "<th>Item</th>" in chunks[1].text
+    assert "<td>A</td>" in chunks[1].text
     assert "<table>" not in chunks[0].text
 
 
@@ -603,3 +609,177 @@ def test_search_rejects_index_with_changed_source_hash(
         service.search(standard.id, "клапан")
 
     assert standard.status == ProcessingStatus.STALE
+
+
+def test_table_rows_repeat_header_and_keep_row_coordinates() -> None:
+    document = parse_markdown(
+        "# Standard\n\n"
+        "## 4.2 Loads\n\n"
+        "<table>\n"
+        "<tr><th>Item</th><th>Load</th></tr>\n"
+        "<tr><td>A</td><td>12</td></tr>\n"
+        "<tr><td>B</td><td>15</td></tr>\n"
+        "</table>\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(
+            max_chars=300,
+            overlap_chars=20,
+            table_max_chars=200,
+        ),
+    )
+
+    table_chunks = [chunk for chunk in chunks if chunk.kind == "table"]
+    assert len(table_chunks) == 2
+    assert all("<th>Item</th>" in chunk.text for chunk in table_chunks)
+    assert "<td>A</td>" in table_chunks[0].text
+    assert "<td>B</td>" not in table_chunks[0].text
+    assert "<td>B</td>" in table_chunks[1].text
+    assert "<td>A</td>" not in table_chunks[1].text
+    assert table_chunks[0].table_id == table_chunks[1].table_id
+    assert table_chunks[0].source_start_line == 7
+    assert table_chunks[1].source_start_line == 8
+    assert all(
+        chunk.text.startswith("Стандарт: Standard\nРаздел:")
+        for chunk in table_chunks
+    )
+
+
+def test_heading_notes_share_table_id() -> None:
+    document = parse_markdown(
+        "# Standard\n\n"
+        "## Таблица 2\n\n"
+        "<table>\n"
+        "<tr><th>Item</th><th>Load</th></tr>\n"
+        "<tr><td>A</td><td>12</td></tr>\n"
+        "</table>\n\n"
+        "### Примечания:\n\n"
+        "1. Первое примечание.\n\n"
+        "2. Второе примечание.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    table_chunks = [chunk for chunk in chunks if chunk.kind == "table"]
+    note_chunks = [
+        chunk
+        for chunk in chunks
+        if chunk.kind == "text" and "примечание" in chunk.text
+    ]
+    assert len(table_chunks) == 1
+    assert len(note_chunks) == 2
+    assert table_chunks[0].table_id is not None
+    assert all(
+        chunk.table_id == table_chunks[0].table_id
+        for chunk in note_chunks
+    )
+    assert all(chunk.kind == "text" for chunk in note_chunks)
+
+
+def test_adjacent_notes_share_table_id() -> None:
+    document = parse_markdown(
+        "## 4.2 Loads\n\n"
+        "4.2.1. Before table.\n\n"
+        "<table>\n"
+        "<tr><th>Item</th><th>Load</th></tr>\n"
+        "<tr><td>A</td><td>12</td></tr>\n"
+        "</table>\n\n"
+        "Примечания:\n\n"
+        "Текст примечания к таблице.\n\n"
+        "4.2.2. After table.\n"
+    )
+
+    chunks = build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(),
+    )
+
+    table_chunk = next(
+        chunk for chunk in chunks if chunk.kind == "table"
+    )
+    note_chunks = [
+        chunk
+        for chunk in chunks
+        if chunk.kind == "text" and "примечан" in chunk.text.casefold()
+    ]
+    after_chunk = next(
+        chunk for chunk in chunks if chunk.clause == "4.2.2"
+    )
+    assert table_chunk.table_id is not None
+    assert note_chunks
+    assert all(
+        chunk.table_id == table_chunk.table_id
+        for chunk in note_chunks
+    )
+    assert after_chunk.table_id is None
+
+
+def test_table_search_text_omits_html_tags(
+    indexing_parts: tuple[
+        IndexingService,
+        Session,
+        Standard,
+        Settings,
+    ],
+) -> None:
+    _service, session, standard, settings = indexing_parts
+    source = (
+        "# ГОСТ 1\n\n"
+        "## 7.4 Клапаны\n\n"
+        "<table><tr><th>Item</th><th>Load</th></tr>"
+        "<tr><td>Клапан</td><td>12</td></tr></table>\n"
+    )
+    content = source.encode()
+    storage = LocalStorage(settings)
+    storage.write_source(standard.id, "standard.md", content)
+    standard.sha256 = hashlib.sha256(content).hexdigest()
+    session.commit()
+
+    recorded: list[str] = []
+
+    class RecordingEmbeddings(StubEmbeddings):
+        def embed_documents(
+            self,
+            texts: list[str],
+        ) -> list[list[float]]:
+            recorded.extend(texts)
+            return super().embed_documents(texts)
+
+    service = IndexingService(
+        session,
+        settings,
+        storage,
+        RecordingEmbeddings(),
+    )
+    service.request_build(standard.id, overwrite=True)
+
+    assert recorded
+    assert all("<table>" not in text for text in recorded)
+    assert all("<td>" not in text for text in recorded)
+    assert any("Клапан" in text for text in recorded)
+    chunks = json.loads(
+        (settings.indexes_dir / standard.id / "chunks.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    table_chunk = next(
+        item for item in chunks if item["kind"] == "table"
+    )
+    assert "<table>" in table_chunk["text"]
+    manifest = json.loads(
+        (
+            settings.indexes_dir / standard.id / "manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert manifest["version"] == 5

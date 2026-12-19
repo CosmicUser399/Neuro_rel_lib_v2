@@ -1,6 +1,7 @@
 """Bounded multi-standard RAG workflow with source-safe citations."""
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 from app.db.models import ProcessingStatus, Standard
 from app.services.indexing import (
+    IndexChunk,
     IndexingService,
     IndexNotReadyError,
     SearchHit,
@@ -28,6 +30,10 @@ _NO_ANSWER = (
 _MAX_PROFILE_CHARS = 12_000
 _MAX_HISTORY_MESSAGES = 8
 _PayloadT = TypeVar("_PayloadT", bound=BaseModel)
+_TABLE_ROW = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.I | re.S)
+_TABLE_CELL = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.I | re.S)
+_HTML_TAG = re.compile(r"<[^>]+>")
+_TOKEN = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +140,13 @@ class Retriever(Protocol):
     ) -> list[SearchHit]:
         """Search one standard index."""
 
+    def table_notes(
+        self,
+        standard_id: str,
+        table_id: str,
+    ) -> list[IndexChunk]:
+        """Load note chunks that belong to one table."""
+
 
 class _IndexingRetriever:
     """Create an isolated database session for each parallel search."""
@@ -166,6 +179,21 @@ class _IndexingRetriever:
                 self._storage,
             )
             return service.search(standard_id, query, top_k)
+
+    def table_notes(
+        self,
+        standard_id: str,
+        table_id: str,
+    ) -> list[IndexChunk]:
+        """Load table notes through a worker-local session."""
+
+        with self._sessions() as session:
+            service = IndexingService(
+                session,
+                self._settings,
+                self._storage,
+            )
+            return service.table_notes(standard_id, table_id)
 
 
 class _RAGState(TypedDict, total=False):
@@ -313,8 +341,10 @@ class OpenAIRAGModel:
             _AnswerPayload,
             (
                 "Answer only from supplied evidence. State conflicts "
-                "explicitly. Return every chunk_id that directly supports "
-                "the answer. Do not invent references."
+                "explicitly. If table notes are present, add the relevant "
+                "note comments after the table answer. Return every "
+                "chunk_id that directly supports the answer. Do not "
+                "invent references."
             ),
             {
                 "question": question,
@@ -509,9 +539,13 @@ class RAGGraph:
                     hits.extend(future.result())
                 except IndexNotReadyError:
                     failures[identifier] = "index_not_ready"
-        evidence = _merge_evidence(
+        merged = _merge_evidence(
             hits,
             self._settings.rag_max_evidence,
+        )
+        evidence = _attach_table_notes(
+            merged,
+            self._retriever,
         )
         return {
             "evidence": evidence,
@@ -569,10 +603,19 @@ class RAGGraph:
         citations = _validated_citations(
             draft.cited_chunk_ids,
             state["evidence"],
+            state["question"],
+            draft.answer,
         )
         if not citations or not draft.answer.strip():
             return self._not_found(state)
-        answer = _render_answer(draft.answer, citations)
+        answer = _render_answer(
+            _answer_with_notes(
+                draft.answer,
+                citations,
+                state["evidence"],
+            ),
+            citations,
+        )
         trace = _trace(
             state,
             "answer",
@@ -651,9 +694,46 @@ def _merge_evidence(
     return tuple(ranked[:limit])
 
 
+def _attach_table_notes(
+    evidence: tuple[SearchHit, ...],
+    retriever: Retriever,
+) -> tuple[SearchHit, ...]:
+    """Append notes of retrieved table rows beyond the evidence cap."""
+
+    seen = {hit.chunk.chunk_id for hit in evidence}
+    extra: list[SearchHit] = []
+    requested: set[tuple[str, str]] = set()
+    for hit in evidence:
+        table_id = hit.chunk.table_id
+        if hit.chunk.kind != "table" or table_id is None:
+            continue
+        key = (hit.chunk.standard_id, table_id)
+        if key in requested:
+            continue
+        requested.add(key)
+        for chunk in retriever.table_notes(
+            hit.chunk.standard_id,
+            table_id,
+        ):
+            if chunk.chunk_id in seen:
+                continue
+            seen.add(chunk.chunk_id)
+            extra.append(
+                SearchHit(
+                    chunk=chunk,
+                    score=0.0,
+                    dense_rank=None,
+                    lexical_rank=None,
+                )
+            )
+    return (*evidence, *extra)
+
+
 def _validated_citations(
     requested_ids: tuple[str, ...],
     evidence: tuple[SearchHit, ...],
+    question: str,
+    answer: str,
 ) -> tuple[RAGCitation, ...]:
     by_id = {hit.chunk.chunk_id: hit.chunk for hit in evidence}
     citations: list[RAGCitation] = []
@@ -667,17 +747,219 @@ def _validated_citations(
             continue
         seen_ids.add(identifier)
         seen_texts.add(chunk.text)
-        citations.append(
-            RAGCitation(
-                chunk_id=chunk.chunk_id,
-                standard_id=chunk.standard_id,
-                standard_name=chunk.standard_name,
-                section=chunk.section,
-                clause=chunk.clause,
-                excerpt=chunk.text[:500],
-            )
-        )
+        citations.append(_citation_from_chunk(chunk))
+    citations = _filter_unrelated_table_rows(
+        citations,
+        evidence,
+        question,
+        answer,
+    )
+    seen_ids = {citation.chunk_id for citation in citations}
+    citations = _append_cited_table_notes(
+        citations,
+        evidence,
+        seen_ids,
+    )
     return tuple(citations)
+
+
+def _citation_excerpt(chunk: IndexChunk) -> str:
+    if chunk.kind == "table" or chunk.table_id is not None:
+        return chunk.text
+    return chunk.text[:500]
+
+
+def _citation_from_chunk(chunk: IndexChunk) -> RAGCitation:
+    return RAGCitation(
+        chunk_id=chunk.chunk_id,
+        standard_id=chunk.standard_id,
+        standard_name=chunk.standard_name,
+        section=chunk.section,
+        clause=chunk.clause,
+        excerpt=_citation_excerpt(chunk),
+    )
+
+
+def _append_cited_table_notes(
+    citations: list[RAGCitation],
+    evidence: tuple[SearchHit, ...],
+    seen_ids: set[str],
+) -> list[RAGCitation]:
+    """Add notes of cited table rows to the fragment list."""
+
+    by_id = {hit.chunk.chunk_id: hit.chunk for hit in evidence}
+    cited_tables: set[tuple[str, str]] = set()
+    for citation in citations:
+        chunk = by_id.get(citation.chunk_id)
+        if (
+            chunk is None
+            or chunk.kind != "table"
+            or chunk.table_id is None
+        ):
+            continue
+        cited_tables.add((chunk.standard_id, chunk.table_id))
+    if not cited_tables:
+        return citations
+    extra: list[RAGCitation] = []
+    for hit in evidence:
+        chunk = hit.chunk
+        key = (chunk.standard_id, chunk.table_id)
+        if (
+            chunk.kind != "text"
+            or chunk.table_id is None
+            or key not in cited_tables
+            or chunk.chunk_id in seen_ids
+        ):
+            continue
+        seen_ids.add(chunk.chunk_id)
+        extra.append(_citation_from_chunk(chunk))
+    return [*citations, *extra]
+
+
+def _filter_unrelated_table_rows(
+    citations: list[RAGCitation],
+    evidence: tuple[SearchHit, ...],
+    question: str,
+    answer: str,
+) -> list[RAGCitation]:
+    """Keep table-row fragments that match the question or answer."""
+
+    by_id = {hit.chunk.chunk_id: hit.chunk for hit in evidence}
+    table_citations = [
+        citation
+        for citation in citations
+        if (
+            (chunk := by_id.get(citation.chunk_id)) is not None
+            and chunk.kind == "table"
+        )
+    ]
+    if not table_citations:
+        return citations
+    matched_ids = {
+        citation.chunk_id
+        for citation in table_citations
+        if _table_row_matches(
+            by_id[citation.chunk_id],
+            question,
+            answer,
+        )
+    }
+    if not matched_ids:
+        return citations
+    return [
+        citation
+        for citation in citations
+        if (
+            (chunk := by_id.get(citation.chunk_id)) is None
+            or chunk.kind != "table"
+            or citation.chunk_id in matched_ids
+        )
+    ]
+
+
+def _table_row_matches(
+    chunk: IndexChunk,
+    question: str,
+    answer: str,
+) -> bool:
+    label = _table_row_label(chunk.text)
+    if not label:
+        return False
+    return _label_matches(label, question) or _label_matches(
+        label,
+        answer,
+    )
+
+
+def _table_row_label(text: str) -> str:
+    rows = _TABLE_ROW.findall(text)
+    if not rows:
+        return ""
+    cells = _TABLE_CELL.findall(rows[-1])
+    if not cells:
+        return ""
+    return " ".join(_HTML_TAG.sub(" ", cells[0]).split())
+
+
+def _label_matches(label: str, text: str) -> bool:
+    normalized_label = " ".join(label.casefold().split())
+    normalized_text = " ".join(text.casefold().split())
+    if not normalized_label or not normalized_text:
+        return False
+    if normalized_label in normalized_text:
+        return True
+    label_tokens = _TOKEN.findall(normalized_label)
+    text_tokens = _TOKEN.findall(normalized_text)
+    if not label_tokens or not text_tokens:
+        return False
+    return all(
+        any(
+            _tokens_close(label_token, text_token)
+            for text_token in text_tokens
+        )
+        for label_token in label_tokens
+    )
+
+
+def _tokens_close(left: str, right: str) -> bool:
+    if left == right:
+        return True
+    if min(len(left), len(right)) < 6:
+        return False
+    return _edit_distance(left, right) <= 1
+
+
+def _edit_distance(left: str, right: str) -> int:
+    if left == right:
+        return 0
+    if not left:
+        return len(right)
+    if not right:
+        return len(left)
+    previous = list(range(len(right) + 1))
+    for i, left_char in enumerate(left, start=1):
+        current = [i]
+        for j, right_char in enumerate(right, start=1):
+            insert_cost = current[j - 1] + 1
+            delete_cost = previous[j] + 1
+            replace_cost = previous[j - 1] + (
+                0 if left_char == right_char else 1
+            )
+            current.append(min(insert_cost, delete_cost, replace_cost))
+        previous = current
+    return previous[-1]
+
+
+def _note_body(text: str) -> str:
+    parts = text.split("\n\n", 1)
+    if len(parts) == 2:
+        return parts[1].strip()
+    return text.strip()
+
+
+def _answer_with_notes(
+    answer: str,
+    citations: tuple[RAGCitation, ...],
+    evidence: tuple[SearchHit, ...],
+) -> str:
+    """Append cited table notes to the chat answer."""
+
+    by_id = {hit.chunk.chunk_id: hit.chunk for hit in evidence}
+    notes: list[str] = []
+    for citation in citations:
+        chunk = by_id.get(citation.chunk_id)
+        if (
+            chunk is None
+            or chunk.kind != "text"
+            or chunk.table_id is None
+        ):
+            continue
+        body = _note_body(chunk.text)
+        if body and body not in answer and body not in notes:
+            notes.append(body)
+    if not notes:
+        return answer
+    return answer.rstrip() + "\n\nПримечания:\n" + "\n".join(notes)
 
 
 def _render_answer(

@@ -9,9 +9,10 @@ import shutil
 import tempfile
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from html import unescape
 from pathlib import Path
 from typing import Any, Protocol, cast
 from uuid import uuid4
@@ -27,6 +28,7 @@ from app.db.models import IndexBuild, ProcessingStatus, Standard
 from app.parsers.markdown import (
     DocumentSection,
     HtmlTable,
+    HtmlTableRow,
     ParsedMarkdown,
     parse_markdown,
 )
@@ -42,8 +44,10 @@ _PAGE_LABEL = re.compile(
     re.IGNORECASE,
 )
 _DASH_RULE = re.compile(r"^[ \t]*-{3,}[ \t]*$")
+_HTML_TAG = re.compile(r"<[^>]+>")
+_NOTE_TITLE = re.compile(r"^примечани[ея]\b", re.IGNORECASE)
 _PAGE_JOIN = "\u00a0"
-_MANIFEST_VERSION = 4
+_MANIFEST_VERSION = 5
 _RRF_K = 60
 
 
@@ -89,6 +93,7 @@ class IndexChunk:
     source_start_line: int
     source_end_line: int
     kind: str = "text"
+    table_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,6 +226,27 @@ class IndexingService:
         )
         return _fuse_ranks(chunks, dense_ranks, lexical_ranks, limit)
 
+    def table_notes(
+        self,
+        standard_id: str,
+        table_id: str,
+    ) -> list[IndexChunk]:
+        """Return note chunks that belong to one indexed table."""
+
+        if not table_id:
+            return []
+        standard = self._get_standard(standard_id)
+        index_directory = self._storage.index_dir(standard.id)
+        manifest = self._valid_manifest(standard, index_directory)
+        if manifest is None:
+            return []
+        chunks = _read_chunks(index_directory / "chunks.json")
+        return [
+            chunk
+            for chunk in chunks
+            if chunk.table_id == table_id and chunk.kind == "text"
+        ]
+
     def _build(
         self,
         standard: Standard,
@@ -257,7 +283,7 @@ class IndexingService:
                 raise ValueError("The document produced no indexable chunks.")
             vectors: np.ndarray[Any, np.dtype[np.float32]] = np.asarray(
                 self._embedding_provider().embed_documents(
-                    [chunk.text for chunk in chunks]
+                    [_chunk_search_text(chunk) for chunk in chunks]
                 ),
                 dtype=np.float32,
             )
@@ -497,9 +523,9 @@ def build_structural_chunks(
                     )
                 )
             for table in block.tables:
-                for table_text in _split_table(
-                    table,
-                    active_config.table_max_chars,
+                table_id = _make_table_id(standard_id, table)
+                for body, start_line, end_line in _table_row_chunks(
+                    table
                 ):
                     chunks.append(
                         _make_chunk(
@@ -507,13 +533,14 @@ def build_structural_chunks(
                             standard_name,
                             section_name,
                             block.clause,
-                            table_text,
-                            table.source.start_line,
-                            table.source.end_line,
+                            body,
+                            start_line,
+                            end_line,
                             "table",
+                            table_id,
                         )
                     )
-    return chunks
+    return _link_table_notes(document, chunks, standard_id)
 
 
 def _make_chunk(
@@ -525,6 +552,7 @@ def _make_chunk(
     start_line: int,
     end_line: int,
     kind: str,
+    table_id: str | None = None,
 ) -> IndexChunk:
     context = f"Стандарт: {standard_name}\nРаздел: {section}"
     text = f"{context}\n\n{body}".strip()
@@ -549,6 +577,7 @@ def _make_chunk(
         source_start_line=start_line,
         source_end_line=end_line,
         kind=kind,
+        table_id=table_id,
     )
 
 
@@ -642,33 +671,250 @@ def _split_long_text(
     return [part for part in parts if part]
 
 
-def _split_table(table: HtmlTable, max_chars: int) -> list[str]:
-    if not table.rows:
-        return []
-    header = " | ".join(table.rows[0])
-    groups: list[str] = []
-    current = [header]
-    for row in table.rows[1:]:
-        serialized = " | ".join(row)
-        if len(header) + len(serialized) + 1 > max_chars:
-            if len(current) > 1:
-                groups.append("\n".join(current))
-                current = [header]
-            available = max(1, max_chars - len(header) - 1)
-            groups.extend(
-                f"{header}\n{part}"
-                for part in _split_long_text(serialized, available, 0)
+def _table_row_chunks(
+    table: HtmlTable,
+) -> list[tuple[str, int, int]]:
+    """Build one HTML body per data row, repeating the header."""
+
+    data_rows = [
+        row for row in table.table_rows if not row.is_header
+    ]
+    if not table.table_rows:
+        body = table.html or table.text
+        if not body:
+            return []
+        return [
+            (
+                body,
+                table.source.start_line,
+                table.source.end_line,
             )
+        ]
+    if not data_rows:
+        header_rows = [
+            row for row in table.table_rows if row.is_header
+        ]
+        start_line = (
+            header_rows[0].source.start_line
+            if header_rows
+            else table.source.start_line
+        )
+        end_line = (
+            header_rows[-1].source.end_line
+            if header_rows
+            else table.source.end_line
+        )
+        return [(_render_table_html(table, None), start_line, end_line)]
+    return [
+        (
+            _render_table_html(table, row),
+            row.source.start_line,
+            row.source.end_line,
+        )
+        for row in data_rows
+    ]
+
+
+def _render_table_html(
+    table: HtmlTable,
+    row: HtmlTableRow | None,
+) -> str:
+    parts = ["<table>"]
+    if table.caption:
+        parts.append(table.caption)
+    parts.extend(
+        header.html
+        for header in table.table_rows
+        if header.is_header
+    )
+    if row is not None:
+        parts.append(row.html)
+    parts.append("</table>")
+    return "\n".join(part for part in parts if part)
+
+
+def _make_table_id(standard_id: str, table: HtmlTable) -> str:
+    identity = "\0".join(
+        (
+            standard_id,
+            str(table.source.start_line),
+            str(table.source.end_line),
+        )
+    )
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+
+
+def _link_table_notes(
+    document: ParsedMarkdown,
+    chunks: list[IndexChunk],
+    standard_id: str,
+) -> list[IndexChunk]:
+    """Attach a shared table_id to a table and its notes."""
+
+    assignments: dict[str, str] = {}
+    table_clauses = {
+        chunk.table_id: chunk.clause
+        for chunk in chunks
+        if chunk.kind == "table" and chunk.table_id is not None
+    }
+    for table in document.tables:
+        table_id = _make_table_id(standard_id, table)
+        for chunk in chunks:
+            if chunk.kind != "text" or chunk.chunk_id in assignments:
+                continue
+            if _chunk_is_heading_note(document, chunk, table):
+                assignments[chunk.chunk_id] = table_id
+                continue
+            note_range = _adjacent_note_range(
+                document,
+                table,
+                table_clauses.get(table_id),
+            )
+            if note_range is None:
+                continue
+            if _chunk_overlaps(chunk, note_range[0], note_range[1]):
+                assignments[chunk.chunk_id] = table_id
+    if not assignments:
+        return chunks
+    return [
+        replace(chunk, table_id=assignments[chunk.chunk_id])
+        if chunk.chunk_id in assignments
+        else chunk
+        for chunk in chunks
+    ]
+
+
+def _chunk_is_heading_note(
+    document: ParsedMarkdown,
+    chunk: IndexChunk,
+    table: HtmlTable,
+) -> bool:
+    section = _section_for_line(document, chunk.source_start_line)
+    if section is None or section.heading is None:
+        return False
+    heading = section.heading
+    if not _is_notes_title(heading.title) or len(heading.path) < 2:
+        return False
+    parent_tables = _tables_in_heading_path(
+        document,
+        heading.path[:-1],
+    )
+    return bool(parent_tables) and parent_tables[-1] is table
+
+
+def _adjacent_note_range(
+    document: ParsedMarkdown,
+    table: HtmlTable,
+    table_clause: str | None,
+) -> tuple[int, int] | None:
+    section = _section_for_line(document, table.source.start_line)
+    if section is None:
+        return None
+    lines = document.text.splitlines()
+    cursor = table.source.end_line
+    limit = min(section.source.end_line, len(lines))
+    while cursor < limit and not lines[cursor].strip():
+        cursor += 1
+    if cursor >= limit or not _is_notes_line(lines[cursor]):
+        return None
+    note_start = cursor + 1
+    note_end = section.source.end_line
+    later_starts = [
+        item.source.start_line
+        for item in document.tables
+        if item.source.start_line > table.source.end_line
+    ]
+    if later_starts:
+        note_end = min(note_end, min(later_starts) - 1)
+    section_tables = [
+        item
+        for item in document.tables
+        if _table_in_section(item, section)
+    ]
+    for line_no, number in chunk_boundaries(
+        section,
+        lines,
+        section_tables,
+    ):
+        if line_no <= note_start or line_no > note_end:
             continue
-        proposed = "\n".join([*current, serialized])
-        if len(proposed) > max_chars and len(current) > 1:
-            groups.append("\n".join(current))
-            current = [header, serialized]
-        else:
-            current.append(serialized)
-    if len(current) > 1 or not groups:
-        groups.append("\n".join(current))
-    return groups
+        if _note_boundary_stops(number, table_clause):
+            note_end = line_no - 1
+            break
+    if note_end < note_start:
+        return None
+    return note_start, note_end
+
+
+def _note_boundary_stops(
+    number: str,
+    table_clause: str | None,
+) -> bool:
+    if table_clause is None:
+        return "." in number
+    table_depth = table_clause.count(".") + 1
+    number_depth = number.count(".") + 1
+    return number_depth >= table_depth
+
+
+def _tables_in_heading_path(
+    document: ParsedMarkdown,
+    path: tuple[str, ...],
+) -> list[HtmlTable]:
+    found: list[HtmlTable] = []
+    for section in document.sections:
+        if section.heading is None or section.heading.path != path:
+            continue
+        found.extend(
+            table
+            for table in document.tables
+            if _table_in_section(table, section)
+        )
+    return found
+
+
+def _section_for_line(
+    document: ParsedMarkdown,
+    line_no: int,
+) -> DocumentSection | None:
+    for section in document.sections:
+        if (
+            section.source.start_line
+            <= line_no
+            <= section.source.end_line
+        ):
+            return section
+    return None
+
+
+def _is_notes_title(title: str) -> bool:
+    cleaned = title.strip().strip("*_`").rstrip(":").strip()
+    return bool(_NOTE_TITLE.match(cleaned))
+
+
+def _is_notes_line(line: str) -> bool:
+    cleaned = line.strip().lstrip("*_`").strip()
+    return bool(_NOTE_TITLE.match(cleaned))
+
+
+def _chunk_overlaps(
+    chunk: IndexChunk,
+    start_line: int,
+    end_line: int,
+) -> bool:
+    return not (
+        chunk.source_end_line < start_line
+        or chunk.source_start_line > end_line
+    )
+
+
+def _chunk_search_text(chunk: IndexChunk) -> str:
+    """Return plain text used for embeddings and BM25."""
+
+    if chunk.kind != "table":
+        return chunk.text
+    stripped = unescape(_HTML_TAG.sub(" ", chunk.text))
+    return " ".join(stripped.split())
 
 
 def _subclause_blocks(
@@ -885,7 +1131,9 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _write_bm25(path: Path, chunks: Sequence[IndexChunk]) -> None:
-    tokenized = [_tokenize(chunk.text) for chunk in chunks]
+    tokenized = [
+        _tokenize(_chunk_search_text(chunk)) for chunk in chunks
+    ]
     frequencies: Counter[str] = Counter()
     for tokens in tokenized:
         frequencies.update(set(tokens))
@@ -923,7 +1171,7 @@ def _bm25_ranks(
     b = float(data["b"])
     scores: list[tuple[int, float]] = []
     for index, chunk in enumerate(chunks):
-        tokens = _tokenize(chunk.text)
+        tokens = _tokenize(_chunk_search_text(chunk))
         counts = Counter(tokens)
         score = 0.0
         for token in query_tokens:
@@ -991,7 +1239,12 @@ def _fuse_ranks(
 
 def _read_chunks(path: Path) -> list[IndexChunk]:
     values = json.loads(path.read_text(encoding="utf-8"))
-    return [IndexChunk(**value) for value in values]
+    chunks: list[IndexChunk] = []
+    for value in values:
+        payload = dict(value)
+        payload.setdefault("table_id", None)
+        chunks.append(IndexChunk(**payload))
+    return chunks
 
 
 def _validate_vectors(vectors: np.ndarray[Any, Any], count: int) -> None:

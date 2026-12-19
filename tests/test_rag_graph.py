@@ -23,8 +23,13 @@ from app.storage import LocalStorage
 class StubRetriever:
     """Return one relevant chunk per selected standard."""
 
-    def __init__(self, hits: dict[str, list[SearchHit]]) -> None:
+    def __init__(
+        self,
+        hits: dict[str, list[SearchHit]],
+        notes: dict[tuple[str, str], list[IndexChunk]] | None = None,
+    ) -> None:
         self._hits = hits
+        self._notes = notes or {}
         self.queries: list[tuple[str, str]] = []
 
     def search(
@@ -35,6 +40,13 @@ class StubRetriever:
     ) -> list[SearchHit]:
         self.queries.append((standard_id, query))
         return self._hits.get(standard_id, [])[:top_k]
+
+    def table_notes(
+        self,
+        standard_id: str,
+        table_id: str,
+    ) -> list[IndexChunk]:
+        return list(self._notes.get((standard_id, table_id), []))
 
 
 class StubModel:
@@ -107,22 +119,49 @@ def _hit(
     standard_name: str,
     clause: str,
     score: float,
+    *,
+    kind: str = "text",
+    table_id: str | None = None,
+    chunk_id: str | None = None,
+    text: str | None = None,
 ) -> SearchHit:
     chunk = IndexChunk(
-        chunk_id=f"{standard_id}-{clause}",
+        chunk_id=chunk_id or f"{standard_id}-{clause}",
         standard_id=standard_id,
         standard_name=standard_name,
         section=f"Раздел {clause}",
         clause=clause,
-        text=f"Требование пункта {clause}.",
+        text=text or f"Требование пункта {clause}.",
         source_start_line=1,
         source_end_line=2,
+        kind=kind,
+        table_id=table_id,
     )
     return SearchHit(
         chunk=chunk,
         score=score,
         dense_rank=1,
         lexical_rank=1,
+    )
+
+
+def _note_chunk(
+    standard_id: str,
+    standard_name: str,
+    table_id: str,
+    suffix: str,
+) -> IndexChunk:
+    return IndexChunk(
+        chunk_id=f"{standard_id}-note-{suffix}",
+        standard_id=standard_id,
+        standard_name=standard_name,
+        section="Таблица 2 > Примечания",
+        clause=suffix,
+        text=f"Примечание {suffix}.",
+        source_start_line=10,
+        source_end_line=11,
+        kind="text",
+        table_id=table_id,
     )
 
 
@@ -247,3 +286,217 @@ def test_graph_retries_once_then_returns_explicit_no_answer(
     }
     assert [item["stage"] for item in result.trace].count("expand") == 1
     assert [item["stage"] for item in result.trace].count("search") == 2
+
+
+class EvidenceModel(StubModel):
+    """Keep retrieved evidence for assertions."""
+
+    def __init__(self, standard_ids: tuple[str, ...]) -> None:
+        super().__init__(standard_ids)
+        self.evidence: tuple[SearchHit, ...] = ()
+
+    def verify(
+        self,
+        query: str,
+        evidence: tuple[SearchHit, ...],
+    ) -> VerificationDecision:
+        self.evidence = evidence
+        return super().verify(query, evidence)
+
+
+def test_found_table_row_appends_notes_beyond_evidence_limit(
+    tmp_path: Path,
+) -> None:
+    session, settings, storage, standards = _parts(tmp_path)
+    settings.rag_max_evidence = 1
+    identifiers = tuple(standard.id for standard in standards)
+    table_id = "table-1"
+    notes = [
+        _note_chunk(standards[0].id, standards[0].name, table_id, "1"),
+        _note_chunk(standards[0].id, standards[0].name, table_id, "2"),
+    ]
+    retriever = StubRetriever(
+        {
+            standards[0].id: [
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "2",
+                    0.9,
+                    kind="table",
+                    table_id=table_id,
+                    chunk_id=f"{standards[0].id}-row-a",
+                    text="<table><tr><td>A</td></tr></table>",
+                )
+            ],
+            standards[1].id: [
+                _hit(standards[1].id, standards[1].name, "7.2", 0.1)
+            ],
+        },
+        notes={(standards[0].id, table_id): notes},
+    )
+    model = EvidenceModel(identifiers)
+    graph = RAGGraph(
+        session,
+        model,
+        retriever,
+        settings,
+        storage,
+    )
+
+    result = graph.invoke("Какова нагрузка?")
+
+    assert result.found
+    evidence_ids = [hit.chunk.chunk_id for hit in model.evidence]
+    assert evidence_ids[0] == f"{standards[0].id}-row-a"
+    assert f"{standards[0].id}-note-1" in evidence_ids
+    assert f"{standards[0].id}-note-2" in evidence_ids
+    assert len(model.evidence) == 3
+    citation_ids = [item.chunk_id for item in result.citations]
+    assert f"{standards[0].id}-note-1" in citation_ids
+    assert f"{standards[0].id}-note-2" in citation_ids
+    row_citation = next(
+        item
+        for item in result.citations
+        if item.chunk_id == f"{standards[0].id}-row-a"
+    )
+    assert "<td>A</td>" in row_citation.excerpt
+    assert "Примечания:" in result.answer
+    assert "Примечание 1." in result.answer
+    assert "Примечание 2." in result.answer
+
+
+def test_two_rows_of_one_table_attach_notes_once(
+    tmp_path: Path,
+) -> None:
+    session, settings, storage, standards = _parts(tmp_path)
+    settings.rag_max_evidence = 2
+    identifiers = tuple(standard.id for standard in standards)
+    table_id = "table-1"
+    notes = [
+        _note_chunk(standards[0].id, standards[0].name, table_id, "1"),
+    ]
+    retriever = StubRetriever(
+        {
+            standards[0].id: [
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "2",
+                    0.9,
+                    kind="table",
+                    table_id=table_id,
+                    chunk_id=f"{standards[0].id}-row-a",
+                    text="<table><tr><td>A</td></tr></table>",
+                ),
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "2",
+                    0.8,
+                    kind="table",
+                    table_id=table_id,
+                    chunk_id=f"{standards[0].id}-row-b",
+                    text="<table><tr><td>B</td></tr></table>",
+                ),
+            ]
+        },
+        notes={(standards[0].id, table_id): notes},
+    )
+    model = EvidenceModel(identifiers)
+    graph = RAGGraph(
+        session,
+        model,
+        retriever,
+        settings,
+        storage,
+    )
+
+    result = graph.invoke("Какова нагрузка?")
+
+    assert result.found
+    evidence_ids = [hit.chunk.chunk_id for hit in model.evidence]
+    assert evidence_ids.count(f"{standards[0].id}-note-1") == 1
+    assert evidence_ids[:2] == [
+        f"{standards[0].id}-row-a",
+        f"{standards[0].id}-row-b",
+    ]
+
+
+class CiteAllRowsModel(EvidenceModel):
+    """Cite every retrieved table row."""
+
+    def answer(
+        self,
+        question: str,
+        evidence: tuple[SearchHit, ...],
+    ) -> AnswerDraft:
+        return AnswerDraft(
+            "Для вещества A нагрузка равна 12.",
+            tuple(
+                hit.chunk.chunk_id
+                for hit in evidence
+                if hit.chunk.kind == "table"
+            ),
+        )
+
+
+def test_fragments_keep_only_the_asked_table_row(
+    tmp_path: Path,
+) -> None:
+    session, settings, storage, standards = _parts(tmp_path)
+    identifiers = tuple(standard.id for standard in standards)
+    table_id = "table-1"
+    retriever = StubRetriever(
+        {
+            standards[0].id: [
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "2",
+                    0.9,
+                    kind="table",
+                    table_id=table_id,
+                    chunk_id=f"{standards[0].id}-row-a",
+                    text=(
+                        "<table><tr><th>Item</th></tr>"
+                        "<tr><td>Акрилонитрил</td>"
+                        "<td>2000</td></tr></table>"
+                    ),
+                ),
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "2",
+                    0.8,
+                    kind="table",
+                    table_id=table_id,
+                    chunk_id=f"{standards[0].id}-row-b",
+                    text=(
+                        "<table><tr><th>Item</th></tr>"
+                        "<tr><td>Аммиак</td>"
+                        "<td>5000</td></tr></table>"
+                    ),
+                ),
+            ]
+        }
+    )
+    graph = RAGGraph(
+        session,
+        CiteAllRowsModel(identifiers),
+        retriever,
+        settings,
+        storage,
+    )
+
+    result = graph.invoke(
+        "Каковы классы для объектов с акрилонитрин?"
+    )
+
+    citation_ids = [item.chunk_id for item in result.citations]
+    assert f"{standards[0].id}-row-a" in citation_ids
+    assert f"{standards[0].id}-row-b" not in citation_ids
+    assert "Акрилонитрил" in result.citations[0].excerpt
+    assert "Аммиак" not in "".join(
+        item.excerpt for item in result.citations
+    )
