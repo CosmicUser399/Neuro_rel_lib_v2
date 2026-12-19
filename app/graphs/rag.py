@@ -344,7 +344,13 @@ class OpenAIRAGModel:
                 "explicitly. If table notes are present, add the relevant "
                 "note comments after the table answer. Return every "
                 "chunk_id that directly supports the answer. Do not "
-                "invent references."
+                "invent references. Copy every table cell number, range, "
+                "bound, and inequality exactly as written in the "
+                "evidence. Do not round, convert, interpolate, or "
+                "rewrite values such as changing 'менее 200' to '199' "
+                "or 'до 199'. Keep original decimal separators. Add "
+                "units of measurement from the table header, caption, "
+                "or nearby evidence wherever a quantity is stated."
             ),
             {
                 "question": question,
