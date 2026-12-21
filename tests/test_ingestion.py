@@ -95,6 +95,32 @@ def test_enricher_may_normalize_heading_text() -> None:
     )
 
 
+def test_enricher_may_unwrap_heading_markdown_link() -> None:
+    class LinkEnricher(StubEnricher):
+        def generate_keywords(
+            self,
+            _document: ParsedMarkdown,
+            _seed_keywords: tuple[str, ...],
+        ) -> KeywordResult:
+            return KeywordResult(())
+
+        def normalize_contents(
+            self,
+            _headings: tuple[Heading, ...],
+        ) -> ContentsResult:
+            return ContentsResult(
+                (ContentsItem(1, "E-mail: ornd@safety.ru"),)
+            )
+
+    document = parse_markdown(
+        "# E-mail: [ornd@safety.ru](http://www.mosexp.ru#)\n"
+    )
+
+    artifacts = build_artifacts(document, LinkEnricher())
+
+    assert artifacts.contents == "- E-mail: ornd@safety.ru\n"
+
+
 def test_enricher_cannot_invent_contents_entries() -> None:
     class InvalidEnricher(StubEnricher):
         def generate_keywords(

@@ -19,6 +19,7 @@ _TERMS_SECTION = re.compile(
 _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _TERM_SEPARATOR = re.compile(r"\s+(?:[—–-]|::?)\s+")
 _LOOSE_PERIOD = re.compile(r"(?<!\d)\.(?!\d)")
+_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,9 +173,10 @@ def _extract_table_terms(
 
 
 def _contents_key(title: str) -> str:
-    """Ignore emphasis and periods that are not part of a number."""
+    """Ignore emphasis, markdown links, and loose periods."""
 
-    cleaned = title.casefold().replace("*", "").replace("`", "")
+    cleaned = _MD_LINK.sub(r"\1", title)
+    cleaned = cleaned.casefold().replace("*", "").replace("`", "")
     cleaned = _LOOSE_PERIOD.sub("", cleaned)
     return " ".join(cleaned.split())
 

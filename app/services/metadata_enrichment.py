@@ -110,3 +110,4 @@ class OpenAIMetadataEnricher:
                 for item in parsed.items
             )
         )
+
