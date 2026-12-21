@@ -1,8 +1,10 @@
 """Tests for bounded multi-standard RAG orchestration."""
 
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
@@ -11,6 +13,7 @@ from app.db.base import Base
 from app.db.models import ProcessingStatus, Standard
 from app.graphs.rag import (
     AnswerDraft,
+    OpenAIRAGModel,
     RAGGraph,
     RouteDecision,
     StandardProfile,
@@ -500,3 +503,144 @@ def test_fragments_keep_only_the_asked_table_row(
     assert "Аммиак" not in "".join(
         item.excerpt for item in result.citations
     )
+
+
+def test_answer_instruction_keeps_original_formula_delimiters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, str] = {}
+
+    def fake_parse(
+        _self: OpenAIRAGModel,
+        _response_format: type[object],
+        instruction: str,
+        _payload: object,
+    ) -> SimpleNamespace:
+        captured["instruction"] = instruction
+        return SimpleNamespace(
+            answer="ok",
+            cited_chunk_ids=["chunk-1"],
+        )
+
+    monkeypatch.setattr(OpenAIRAGModel, "_parse", fake_parse)
+    model = OpenAIRAGModel("test-key", "test-model")
+    evidence = (_hit("std-1", "ГОСТ", "1", 1.0, text="$a+b$"),)
+
+    draft = model.answer("Какова формула?", evidence)
+
+    assert draft.answer == "ok"
+    instruction = captured["instruction"]
+    assert "original delimiters" in instruction
+    assert "$...$" in instruction
+    assert "$$...$$" in instruction
+    assert "equation*" in instruction
+    assert "gather*" in instruction
+    assert "multline*" in instruction
+    assert "Do not strip delimiters" in instruction
+    assert "already marked formula" in instruction
+
+
+_EXCERPT_FORMULAS = (
+    "$E = mc^{2}$",
+    "$$R = K W / W_T$$",
+    r"\begin{equation}R = K\end{equation}",
+    r"\begin{equation*}R = K\end{equation*}",
+    r"\begin{gather}R = K\end{gather}",
+    r"\begin{gather*}R = K\end{gather*}",
+    r"\begin{multline}R = K\end{multline}",
+    r"\begin{multline*}R = K\end{multline*}",
+)
+
+
+def _text_crossing_old_excerpt_limit(formula: str) -> str:
+    prefix = "Радиус зоны разрушения: "
+    padding = "я" * (490 - len(prefix))
+    text = f"{prefix}{padding} {formula} Конец пункта."
+    assert len(text) > 500
+    assert formula not in text[:500]
+    return text
+
+
+@pytest.mark.parametrize("formula", _EXCERPT_FORMULAS)
+def test_text_excerpt_keeps_formula_past_old_limit(
+    tmp_path: Path,
+    formula: str,
+) -> None:
+    session, settings, storage, standards = _parts(tmp_path)
+    identifiers = tuple(standard.id for standard in standards)
+    text = _text_crossing_old_excerpt_limit(formula)
+    retriever = StubRetriever(
+        {
+            standards[0].id: [
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "1.5.1",
+                    0.9,
+                    text=text,
+                )
+            ]
+        }
+    )
+    graph = RAGGraph(
+        session,
+        StubModel(identifiers),
+        retriever,
+        settings,
+        storage,
+    )
+
+    result = graph.invoke("Какова формула радиуса?")
+
+    assert result.found
+    assert len(result.citations) == 1
+    excerpt = result.citations[0].excerpt
+    assert excerpt == text
+    assert formula in excerpt
+    assert excerpt.endswith("Конец пункта.")
+
+
+def test_table_excerpt_keeps_cell_formulas_whole(
+    tmp_path: Path,
+) -> None:
+    session, settings, storage, standards = _parts(tmp_path)
+    identifiers = tuple(standard.id for standard in standards)
+    inline = "$E = mc^{2}$"
+    display = "$$\nA = 0,4A_s + 0,4A_p\n$$"
+    text = (
+        "<table><tr><th>Item</th><th>Formula</th></tr>"
+        f"<tr><td>A</td><td>{inline}</td></tr>"
+        f"<tr><td>B</td><td>{display}</td></tr></table>"
+    )
+    retriever = StubRetriever(
+        {
+            standards[0].id: [
+                _hit(
+                    standards[0].id,
+                    standards[0].name,
+                    "2",
+                    0.9,
+                    kind="table",
+                    table_id="table-1",
+                    text=text,
+                )
+            ]
+        }
+    )
+    graph = RAGGraph(
+        session,
+        StubModel(identifiers),
+        retriever,
+        settings,
+        storage,
+    )
+
+    result = graph.invoke("Какова формула в таблице?")
+
+    assert result.found
+    excerpt = result.citations[0].excerpt
+    assert excerpt == text
+    assert inline in excerpt
+    assert display in excerpt
+    assert "<td>A</td>" in excerpt
+    assert "<td>B</td>" in excerpt

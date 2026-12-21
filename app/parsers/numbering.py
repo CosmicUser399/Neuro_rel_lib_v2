@@ -3,6 +3,11 @@
 import re
 from collections.abc import Sequence
 
+from app.parsers.formulas import (
+    formula_spans,
+    line_start_offsets,
+    line_starts_inside_formula,
+)
 from app.parsers.markdown import (
     DocumentSection,
     HtmlTable,
@@ -75,14 +80,22 @@ def _section_clause_lines(
     lines: Sequence[str],
     tables: Sequence[HtmlTable],
 ) -> list[tuple[int, str]]:
-    """Collect unindented clause lines outside this section's tables."""
+    """Collect clause lines outside tables and formulas."""
 
     excluded = _excluded_lines(section, tables)
     found: list[tuple[int, str]] = []
     start = section.source.start_line
     end = min(section.source.end_line, len(lines))
+    joined = "\n".join(lines)
+    spans = formula_spans(joined)
+    offsets = line_start_offsets(lines)
     for line_no in range(start, end + 1):
         if line_no in excluded:
+            continue
+        if line_no <= len(offsets) and line_starts_inside_formula(
+            offsets[line_no - 1],
+            spans,
+        ):
             continue
         number = clause_number(lines[line_no - 1])
         if number is not None:

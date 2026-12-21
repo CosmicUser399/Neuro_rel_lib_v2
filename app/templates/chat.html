@@ -2,6 +2,46 @@
 
 {% block title %}{{ chat.title }} · Engineering Standards RAG{% endblock %}
 
+{% block head %}
+<script>
+    window.MathJax = {
+        tex: {
+            inlineMath: [["$", "$"]],
+            displayMath: [
+                ["$$", "$$"],
+                ["\\begin{equation}", "\\end{equation}"],
+                ["\\begin{equation*}", "\\end{equation*}"],
+                ["\\begin{gather}", "\\end{gather}"],
+                ["\\begin{gather*}", "\\end{gather*}"],
+                ["\\begin{multline}", "\\end{multline}"],
+                ["\\begin{multline*}", "\\end{multline*}"]
+            ],
+            processEnvironments: true,
+            processEscapes: true,
+            packages: {"[+]": ["noerrors"]}
+        },
+        loader: {
+            load: ["[tex]/noerrors"]
+        },
+        options: {
+            skipHtmlTags: [
+                "script",
+                "style",
+                "textarea",
+                "pre",
+                "code"
+            ]
+        },
+        startup: {
+            typeset: false
+        }
+    };
+</script>
+<script
+    src="https://unpkg.com/mathjax@3.2.2/es5/tex-chtml.js">
+</script>
+{% endblock %}
+
 {% block content %}
 <div class="row spread">
     <div>
@@ -29,4 +69,85 @@
         </div>
     </form>
 </section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+    (function () {
+        var messages = document.getElementById("messages");
+        var pendingClear = false;
+        var waitingForLoad = false;
+
+        function mathJaxIsReady() {
+            var mathJax = window.MathJax;
+            return Boolean(
+                mathJax
+                && mathJax.startup
+                && mathJax.startup.promise
+                && typeof mathJax.typesetPromise === "function"
+                && typeof mathJax.typesetClear === "function"
+            );
+        }
+
+        function runTypeset(clearPrevious) {
+            if (!messages) {
+                return;
+            }
+            try {
+                if (clearPrevious) {
+                    window.MathJax.typesetClear([messages]);
+                }
+                window.MathJax.typesetPromise([messages]).catch(
+                    function () {}
+                );
+            } catch (error) {
+                return;
+            }
+        }
+
+        function typesetMessages(clearPrevious) {
+            if (clearPrevious) {
+                pendingClear = true;
+            }
+
+            function start() {
+                var shouldClear = pendingClear;
+                pendingClear = false;
+                window.MathJax.startup.promise.then(
+                    function () {
+                        runTypeset(shouldClear);
+                    }
+                ).catch(function () {});
+            }
+
+            if (mathJaxIsReady()) {
+                start();
+                return;
+            }
+            if (waitingForLoad) {
+                return;
+            }
+            waitingForLoad = true;
+            window.addEventListener("load", function () {
+                waitingForLoad = false;
+                if (mathJaxIsReady()) {
+                    start();
+                }
+            });
+        }
+
+        typesetMessages(false);
+
+        document.body.addEventListener(
+            "htmx:afterSwap",
+            function (event) {
+                var target = event.detail && event.detail.target;
+                if (!target || target.id !== "messages") {
+                    return;
+                }
+                typesetMessages(true);
+            }
+        );
+    })();
+</script>
 {% endblock %}

@@ -167,7 +167,11 @@
             margin-right: 15%;
         }
         .message-content {
+            overflow-x: auto;
             white-space: pre-wrap;
+        }
+        .citation blockquote {
+            overflow-x: auto;
         }
         .citation {
             color: #526078;
@@ -211,6 +215,7 @@
             }
         }
     </style>
+    {% block head %}{% endblock %}
 </head>
 <body>
     <header>
@@ -223,5 +228,6 @@
     <main>
         {% block content %}{% endblock %}
     </main>
+    {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -456,3 +456,136 @@ def test_missing_chat_actions_are_not_found(client: TestClient) -> None:
     )
     assert rename.status_code == 404
     assert client.post("/chats/missing/delete").status_code == 404
+
+
+_FORMULA_MARKERS = (
+    r"\begin{equation}",
+    r"\begin{equation*}",
+    r"\begin{gather}",
+    r"\begin{gather*}",
+    r"\begin{multline}",
+    r"\begin{multline*}",
+)
+
+
+def test_chat_page_loads_mathjax_contract(client: TestClient) -> None:
+    created = client.post("/api/chats", json={"title": "Формулы"})
+    chat_id = created.json()["id"]
+
+    page = client.get(f"/chats/{chat_id}")
+
+    assert page.status_code == 200
+    assert "mathjax@3.2.2" in page.text
+    assert "tex-chtml" in page.text
+    assert 'inlineMath: [["$", "$"]]' in page.text
+    assert '["$$", "$$"]' in page.text
+    for marker in _FORMULA_MARKERS:
+        assert marker in page.text
+    assert "processEnvironments" in page.text
+    assert "htmx:afterSwap" in page.text
+    assert "typesetClear" in page.text
+    assert 'id="question"' in page.text
+
+
+def test_history_and_standards_pages_omit_mathjax(
+    client: TestClient,
+) -> None:
+    history = client.get("/chats")
+    standards = client.get("/standards")
+
+    assert history.status_code == 200
+    assert standards.status_code == 200
+    assert "mathjax" not in history.text.lower()
+    assert "mathjax" not in standards.text.lower()
+
+
+def test_messages_partial_escapes_html_and_keeps_delimiters() -> None:
+    formula_text = (
+        "<script>alert(1)</script> "
+        "$a+b$ $$c=d$$ "
+        r"\begin{equation}x\end{equation} "
+        r"\begin{equation*}y\end{equation*} "
+        r"\begin{gather}z\end{gather} "
+        r"\begin{gather*}w\end{gather*} "
+        r"\begin{multline}u\end{multline} "
+        r"\begin{multline*}v\end{multline*}"
+    )
+    excerpt = (
+        "$E=mc^2$ $$F=ma$$ "
+        r"\begin{equation}p\end{equation} "
+        r"\begin{equation*}q\end{equation*} "
+        r"\begin{gather}r\end{gather} "
+        r"\begin{gather*}s\end{gather*} "
+        r"\begin{multline}t\end{multline} "
+        r"\begin{multline*}n\end{multline*}"
+    )
+    chat = SimpleNamespace(
+        messages=[
+            SimpleNamespace(
+                role="assistant",
+                content=formula_text,
+                citations=[
+                    SimpleNamespace(
+                        standard_id="std-1",
+                        section="1",
+                        clause="1.1",
+                        excerpt=excerpt,
+                    )
+                ],
+            )
+        ]
+    )
+    html = templates.env.get_template(
+        "partials/messages.html"
+    ).render(chat=chat)
+
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    for marker in (
+        "$a+b$",
+        "$$c=d$$",
+        r"\begin{equation}",
+        r"\begin{equation*}",
+        r"\begin{gather}",
+        r"\begin{gather*}",
+        r"\begin{multline}",
+        r"\begin{multline*}",
+        "$E=mc^2$",
+        "$$F=ma$$",
+        r"\end{equation}",
+        r"\end{equation*}",
+        r"\end{gather}",
+        r"\end{gather*}",
+        r"\end{multline}",
+        r"\end{multline*}",
+    ):
+        assert marker in html
+
+
+def test_messages_partial_keeps_long_closed_formula_excerpt() -> None:
+    formula = "$$R = K W / W_T$$"
+    excerpt = ("я" * 490) + " " + formula + " Конец пункта."
+    chat = SimpleNamespace(
+        messages=[
+            SimpleNamespace(
+                role="assistant",
+                content="См. фрагмент.",
+                citations=[
+                    SimpleNamespace(
+                        standard_id="std-1",
+                        section="1",
+                        clause="1.5.1",
+                        excerpt=excerpt,
+                    )
+                ],
+            )
+        ]
+    )
+    html = templates.env.get_template(
+        "partials/messages.html"
+    ).render(chat=chat)
+
+    assert len(excerpt) > 500
+    assert formula in html
+    assert "$$R = K W / W_T$$" in html
+    assert "Конец пункта." in html

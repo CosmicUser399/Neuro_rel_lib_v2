@@ -25,6 +25,12 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.db.models import IndexBuild, ProcessingStatus, Standard
+from app.parsers.formulas import (
+    formula_spans,
+    range_inside_formula,
+    snap_cut_end,
+    snap_overlap_start,
+)
 from app.parsers.markdown import (
     DocumentSection,
     HtmlTable,
@@ -47,7 +53,7 @@ _DASH_RULE = re.compile(r"^[ \t]*-{3,}[ \t]*$")
 _HTML_TAG = re.compile(r"<[^>]+>")
 _NOTE_TITLE = re.compile(r"^примечани[ея]\b", re.IGNORECASE)
 _PAGE_JOIN = "\u00a0"
-_MANIFEST_VERSION = 5
+_MANIFEST_VERSION = 6
 _RRF_K = 60
 
 
@@ -589,11 +595,7 @@ def _split_text_section(
     stripped = text.strip()
     if not stripped:
         return []
-    paragraphs = [
-        paragraph.strip()
-        for paragraph in re.split(r"\n\s*\n", stripped)
-        if paragraph.strip()
-    ]
+    paragraphs = _paragraphs_outside_formulas(stripped)
     results: list[tuple[str, int, int]] = []
     current: list[str] = []
     current_length = 0
@@ -646,14 +648,37 @@ def _split_text_section(
     return results
 
 
+def _paragraphs_outside_formulas(text: str) -> list[str]:
+    """Split on blank lines that are not inside a formula."""
+
+    spans = formula_spans(text)
+    paragraphs: list[str] = []
+    cursor = 0
+    for match in re.finditer(r"\n\s*\n", text):
+        if range_inside_formula(match.start(), match.end(), spans):
+            continue
+        paragraph = text[cursor:match.start()].strip()
+        if paragraph:
+            paragraphs.append(paragraph)
+        cursor = match.end()
+    tail = text[cursor:].strip()
+    if tail:
+        paragraphs.append(tail)
+    return paragraphs
+
+
 def _split_long_text(
     text: str,
     max_chars: int,
     overlap_chars: int,
 ) -> list[str]:
     parts: list[str] = []
+    spans = formula_spans(text)
     start = 0
     while start < len(text):
+        start = snap_overlap_start(start, spans)
+        if start >= len(text):
+            break
         desired_end = min(start + max_chars, len(text))
         end = desired_end
         if desired_end < len(text):
@@ -664,10 +689,15 @@ def _split_long_text(
             )
             if boundary > start + max_chars // 2:
                 end = boundary + 1
+        end = snap_cut_end(end, spans)
+        if end <= start:
+            end = min(len(text), start + 1)
+            end = snap_cut_end(end, spans)
         parts.append(text[start:end].strip())
         if end >= len(text):
             break
         start = max(start + 1, end - overlap_chars)
+        start = snap_overlap_start(start, spans)
     return [part for part in parts if part]
 
 
@@ -1074,6 +1104,7 @@ def _text_parts(
 
     A page break is not a chunk boundary. Until the joined text
     exceeds two size limits, that subclause stays one chunk.
+    After the join, size cuts still keep each formula whole.
     """
 
     if not block.text:

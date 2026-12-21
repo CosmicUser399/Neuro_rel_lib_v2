@@ -16,6 +16,7 @@ from app.parsers.markdown import parse_markdown
 from app.services.indexing import (
     BuildDisposition,
     ChunkingConfig,
+    IndexChunk,
     IndexingService,
     IndexNotReadyError,
     build_structural_chunks,
@@ -782,4 +783,178 @@ def test_table_search_text_omits_html_tags(
             settings.indexes_dir / standard.id / "manifest.json"
         ).read_text(encoding="utf-8")
     )
-    assert manifest["version"] == 5
+    assert manifest["version"] == 6
+
+
+def _formula_chunks(
+    source: str,
+    max_chars: int = 200,
+    overlap_chars: int = 20,
+) -> list[IndexChunk]:
+    document = parse_markdown(source)
+    return build_structural_chunks(
+        document,
+        "standard-id",
+        "Standard",
+        ChunkingConfig(
+            max_chars=max_chars,
+            overlap_chars=overlap_chars,
+            table_max_chars=200,
+        ),
+    )
+
+
+def _assert_formula_intact(
+    chunks: list[IndexChunk],
+    formula: str,
+    marker: str,
+) -> None:
+    carriers = [
+        chunk for chunk in chunks if formula in chunk.text
+    ]
+    assert carriers
+    for chunk in chunks:
+        if marker in chunk.text:
+            assert formula in chunk.text
+
+
+def test_inline_formula_stays_whole_at_size_limit() -> None:
+    formula = "$E = mc^{2} + pV$"
+    prefix = "Начало пункта содержит достаточно текста. " * 4
+    suffix = " После формулы текст продолжается ещё долго. " * 8
+    chunks = _formula_chunks(
+        "## 4. Формулы\n\n"
+        f"4.1. {prefix}{formula}{suffix}\n"
+    )
+
+    assert len(chunks) > 1
+    _assert_formula_intact(chunks, formula, "mc^{2}")
+    assert all(
+        "$E" not in chunk.text or formula in chunk.text
+        for chunk in chunks
+    )
+
+
+def test_display_formula_with_inner_period_stays_whole() -> None:
+    formula = "$$ A = 0,4A_s + 0,4A_p + 0,2A_l. $$"
+    prefix = "Коэффициент сочетаний определяется так. " * 5
+    suffix = " Дальше следует пояснение к формуле. " * 8
+    chunks = _formula_chunks(
+        "## 4. Формулы\n\n"
+        f"4.1. {prefix}{formula}{suffix}\n"
+    )
+
+    assert len(chunks) > 1
+    _assert_formula_intact(chunks, formula, "0,4A_s")
+    assert all(
+        "$$" not in chunk.text or formula in chunk.text
+        for chunk in chunks
+    )
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "$$\nA = 1\n\nB = 2\n$$",
+        "\\begin{equation}\nA = 1\n\nB = 2\n\\end{equation}",
+        "\\begin{equation*}\nA = 1\n\nB = 2\n\\end{equation*}",
+        "\\begin{gather}\nA = 1\n\nB = 2\n\\end{gather}",
+        "\\begin{gather*}\nA = 1\n\nB = 2\n\\end{gather*}",
+        "\\begin{multline}\nA = 1\n\nB = 2\n\\end{multline}",
+        "\\begin{multline*}\nA = 1\n\nB = 2\n\\end{multline*}",
+    ],
+)
+def test_multiline_formula_ignores_inner_blank_lines(
+    formula: str,
+) -> None:
+    prefix = "Перед формулой расположен длинный абзац. " * 6
+    suffix = "После формулы расположен ещё один абзац. " * 6
+    chunks = _formula_chunks(
+        "## 4. Формулы\n\n"
+        f"4.1. {prefix}\n\n"
+        f"{formula}\n\n"
+        f"{suffix}\n"
+    )
+
+    assert len(chunks) > 1
+    _assert_formula_intact(chunks, formula, "A = 1")
+    carriers = [chunk for chunk in chunks if "A = 1" in chunk.text]
+    assert carriers
+    assert all("B = 2" in chunk.text for chunk in carriers)
+
+
+def test_formula_longer_than_limit_stays_in_one_chunk() -> None:
+    formula = "$$" + ("x_i+" * 80) + "y$$"
+    chunks = _formula_chunks(
+        "## 4. Формулы\n\n"
+        "4.1. Короткая подводка.\n\n"
+        f"{formula}\n\n"
+        "Пояснение после длинной формулы.\n",
+        max_chars=200,
+    )
+
+    carriers = [chunk for chunk in chunks if "x_i+" in chunk.text]
+    assert len(carriers) == 1
+    assert formula in carriers[0].text
+    assert len(carriers[0].text) > 200
+
+
+def test_overlap_does_not_start_inside_a_formula() -> None:
+    formula = "$$" + ("A_i+" * 40) + "Z$$"
+    prefix = "Текст до формулы занимает место. " * 8
+    suffix = "Текст после формулы тоже длинный. " * 8
+    chunks = _formula_chunks(
+        "## 4. Формулы\n\n"
+        f"4.1. {prefix}{formula} {suffix}\n",
+        max_chars=200,
+        overlap_chars=40,
+    )
+
+    assert len(chunks) > 1
+    _assert_formula_intact(chunks, formula, "A_i+")
+    for chunk in chunks:
+        if "A_i+" in chunk.text:
+            assert formula in chunk.text
+
+
+def test_number_inside_multiline_formula_does_not_open_clause() -> None:
+    chunks = _formula_chunks(
+        "## Правила\n\n"
+        "1. Первый пункт с формулой:\n"
+        "$$\n"
+        "1. не пункт\n"
+        "A = 1\n"
+        "$$\n\n"
+        "2. Второй пункт.\n",
+        max_chars=1800,
+        overlap_chars=200,
+    )
+
+    assert [chunk.clause for chunk in chunks] == ["1", "2"]
+    assert "не пункт" in chunks[0].text
+    assert "A = 1" in chunks[0].text
+    assert "не пункт" not in chunks[1].text
+
+
+def test_table_row_keeps_cell_formulas_whole() -> None:
+    inline = "$E = mc^{2}$"
+    display = "$$\nA = 0,4A_s + 0,4A_p\n$$"
+    chunks = _formula_chunks(
+        "## 4.2 Loads\n\n"
+        "<table>\n"
+        "<tr><th>Item</th><th>Formula</th></tr>\n"
+        f"<tr><td>A</td><td>{inline}</td></tr>\n"
+        "<tr><td>B</td><td>\n"
+        f"{display}\n"
+        "</td></tr>\n"
+        "</table>\n",
+        max_chars=1800,
+        overlap_chars=200,
+    )
+
+    table_chunks = [chunk for chunk in chunks if chunk.kind == "table"]
+    assert len(table_chunks) == 2
+    assert inline in table_chunks[0].text
+    assert display in table_chunks[1].text
+    assert "<td>A</td>" in table_chunks[0].text
+    assert "<td>B</td>" in table_chunks[1].text

@@ -350,7 +350,16 @@ class OpenAIRAGModel:
                 "rewrite values such as changing 'менее 200' to '199' "
                 "or 'до 199'. Keep original decimal separators. Add "
                 "units of measurement from the table header, caption, "
-                "or nearby evidence wherever a quantity is stated."
+                "or nearby evidence wherever a quantity is stated. "
+                "Copy every formula from the evidence together with "
+                "its original delimiters. Preserve $...$, $$...$$, "
+                "equation, equation*, gather, gather*, multline, and "
+                "multline*. Do not paraphrase a formula in words when "
+                "the question asks for the formula itself or a "
+                "calculation based on it. Do not strip delimiters and "
+                "do not change one environment into another. Do not "
+                "wrap an already marked formula again. Leave "
+                "explanations around a formula as ordinary text."
             ),
             {
                 "question": question,
@@ -770,9 +779,9 @@ def _validated_citations(
 
 
 def _citation_excerpt(chunk: IndexChunk) -> str:
-    if chunk.kind == "table" or chunk.table_id is not None:
-        return chunk.text
-    return chunk.text[:500]
+    """Return the full chunk text as the citation excerpt."""
+
+    return chunk.text
 
 
 def _citation_from_chunk(chunk: IndexChunk) -> RAGCitation:
