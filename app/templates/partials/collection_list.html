@@ -1,0 +1,25 @@
+<div class="dialog-body">
+    <h2>Выбрать подборку</h2>
+    {% if collections %}
+    <div class="stack">
+        {% for collection in collections %}
+        <button
+            class="collection-item"
+            type="button"
+            data-collection-id="{{ collection.id }}">
+            {{ collection.name }} ({{ collection.document_count }})
+        </button>
+        {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">Сохранённых подборок пока нет.</p>
+    {% endif %}
+    <div class="row">
+        <button
+            class="secondary"
+            type="button"
+            id="cancel-choose-collection">
+            Отмена
+        </button>
+    </div>
+</div>

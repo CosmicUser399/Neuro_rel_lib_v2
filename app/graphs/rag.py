@@ -421,13 +421,14 @@ class RAGGraph:
         question: str,
         history: tuple[str, ...] = (),
         summary: str | None = None,
+        allowed_standard_ids: tuple[str, ...] | None = None,
     ) -> RAGResult:
         """Run one question through routing, retrieval, and grounding."""
 
         cleaned = " ".join(question.split())
         if not cleaned:
             raise ValueError("Question cannot be empty.")
-        profiles = self._load_profiles()
+        profiles = self._load_profiles(allowed_standard_ids)
         if not profiles:
             return RAGResult(
                 answer=_NO_ANSWER,
@@ -662,12 +663,30 @@ class RAGGraph:
             ),
         }
 
-    def _load_profiles(self) -> tuple[StandardProfile, ...]:
-        standards = self._session.scalars(
-            select(Standard)
-            .where(Standard.status == ProcessingStatus.READY)
-            .order_by(Standard.created_at.desc(), Standard.id)
+    def _load_profiles(
+        self,
+        allowed_standard_ids: tuple[str, ...] | None = None,
+    ) -> tuple[StandardProfile, ...]:
+        statement = select(Standard).order_by(
+            Standard.created_at.desc(),
+            Standard.id,
         )
+        if allowed_standard_ids is not None:
+            if not allowed_standard_ids:
+                return ()
+            statement = statement.where(
+                Standard.id.in_(allowed_standard_ids)
+            )
+        else:
+            statement = statement.where(
+                Standard.status.in_(
+                    (
+                        ProcessingStatus.READY,
+                        ProcessingStatus.STALE,
+                    )
+                )
+            )
+        standards = self._session.scalars(statement)
         return tuple(self._profile(standard) for standard in standards)
 
     def _profile(self, standard: Standard) -> StandardProfile:

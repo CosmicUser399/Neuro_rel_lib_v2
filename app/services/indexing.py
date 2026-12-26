@@ -55,6 +55,7 @@ _NOTE_TITLE = re.compile(r"^примечани[ея]\b", re.IGNORECASE)
 _PAGE_JOIN = "\u00a0"
 _MANIFEST_VERSION = 6
 _RRF_K = 60
+_INDEX_FILES = ("vectors.faiss", "chunks.json", "bm25.json")
 
 
 class EmbeddingProvider(Protocol):
@@ -195,24 +196,45 @@ class IndexingService:
             )
         return self._build(standard, index_directory)
 
+    def has_current_index(self, standard_id: str) -> bool:
+        """Return whether a standard has a valid current index."""
+
+        standard = self._session.get(Standard, standard_id)
+        if standard is None:
+            return False
+        directory = self._settings.indexes_dir / standard.id
+        if not directory.is_dir():
+            return False
+        return self._valid_manifest(standard, directory) is not None
+
+    def has_index(self, standard_id: str) -> bool:
+        """Return whether a standard has readable index files."""
+
+        standard = self._session.get(Standard, standard_id)
+        if standard is None:
+            return False
+        directory = self._storage.index_dir(standard.id)
+        return self._index_present(directory)
+
     def search(
         self,
         standard_id: str,
         query: str,
         top_k: int | None = None,
     ) -> list[SearchHit]:
-        """Search one current index with dense and BM25 retrieval."""
+        """Search one existing index with dense and BM25 retrieval."""
 
         if not query.strip():
             return []
         standard = self._get_standard(standard_id)
         index_directory = self._storage.index_dir(standard.id)
-        manifest = self._valid_manifest(standard, index_directory)
-        if manifest is None:
+        if not self._index_present(index_directory):
             self._mark_stale(standard)
             raise IndexNotReadyError(
-                f"Standard {standard_id} has no valid current index."
+                f"Standard {standard_id} has no vector index."
             )
+        if self._valid_manifest(standard, index_directory) is None:
+            self._mark_stale(standard)
 
         chunks = _read_chunks(index_directory / "chunks.json")
         limit = min(top_k or self._settings.retrieval_top_k, len(chunks))
@@ -243,8 +265,7 @@ class IndexingService:
             return []
         standard = self._get_standard(standard_id)
         index_directory = self._storage.index_dir(standard.id)
-        manifest = self._valid_manifest(standard, index_directory)
-        if manifest is None:
+        if not self._index_present(index_directory):
             return []
         chunks = _read_chunks(index_directory / "chunks.json")
         return [
@@ -375,6 +396,14 @@ class IndexingService:
                 model=self._settings.embedding_model,
             )
         return self._embeddings
+
+    def _index_present(self, directory: Path) -> bool:
+        """Return whether the required index files exist."""
+
+        return directory.is_dir() and all(
+            (directory / filename).is_file()
+            for filename in _INDEX_FILES
+        )
 
     def _valid_manifest(
         self,

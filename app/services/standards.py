@@ -181,6 +181,9 @@ class StandardsService:
             raise StandardNotFoundError(standard_id)
         name = standard.name
         self._storage.remove_standard(standard.id)
+        from app.services.chats import ChatsService
+
+        ChatsService(self._session).detach_standard(standard.id)
         for citation in list(standard.citations):
             self._session.delete(citation)
         self._session.delete(standard)

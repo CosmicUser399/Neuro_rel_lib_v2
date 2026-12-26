@@ -1,0 +1,29 @@
+<div class="dialog-body">
+    <h2>{{ collection.name }}</h2>
+    <p>Документов: {{ collection.document_count }}</p>
+    {% if collection.documents %}
+    <ul>
+        {% for document in collection.documents %}
+        <li>{{ document.name }}</li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p class="muted">В подборке нет документов с векторным индексом.</p>
+    {% endif %}
+    <div class="row">
+        <button
+            type="button"
+            id="confirm-collection"
+            data-collection-id="{{ collection.id }}"
+            data-standard-ids="{{ collection.documents|map(attribute='id')|join(',') }}"
+            {% if not collection.documents %}disabled{% endif %}>
+            Выбрать
+        </button>
+        <button
+            class="secondary"
+            type="button"
+            id="cancel-collection-detail">
+            Отмена
+        </button>
+    </div>
+</div>

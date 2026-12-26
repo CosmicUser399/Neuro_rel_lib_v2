@@ -13,6 +13,7 @@ from app.core.config import Settings
 from app.db.base import Base
 from app.db.models import ProcessingStatus, Standard
 from app.parsers.markdown import parse_markdown
+from app.services.documents import IndexedDocumentsService
 from app.services.indexing import (
     BuildDisposition,
     ChunkingConfig,
@@ -593,7 +594,7 @@ def test_hybrid_search_finds_exact_clause_number(
     assert hits[0].chunk.standard_id == standard.id
 
 
-def test_search_rejects_index_with_changed_source_hash(
+def test_search_uses_existing_index_after_source_hash_change(
     indexing_parts: tuple[
         IndexingService,
         Session,
@@ -606,10 +607,58 @@ def test_search_rejects_index_with_changed_source_hash(
     standard.sha256 = "0" * 64
     session.commit()
 
+    hits = service.search(standard.id, "клапан")
+
+    assert hits
+    assert standard.status == ProcessingStatus.STALE
+    assert service.has_index(standard.id)
+    assert not service.has_current_index(standard.id)
+
+
+def test_search_rejects_missing_index_files(
+    indexing_parts: tuple[
+        IndexingService,
+        Session,
+        Standard,
+        Settings,
+    ],
+) -> None:
+    service, session, standard, settings = indexing_parts
+    service.request_build(standard.id)
+    index_directory = settings.indexes_dir / standard.id
+    (index_directory / "chunks.json").unlink()
+    session.commit()
+
     with pytest.raises(IndexNotReadyError):
         service.search(standard.id, "клапан")
 
-    assert standard.status == ProcessingStatus.STALE
+    assert not service.has_index(standard.id)
+
+
+def test_catalog_includes_standard_with_stale_index(
+    indexing_parts: tuple[
+        IndexingService,
+        Session,
+        Standard,
+        Settings,
+    ],
+) -> None:
+    service, session, standard, settings = indexing_parts
+    service.request_build(standard.id)
+    standard.sha256 = "0" * 64
+    standard.status = ProcessingStatus.STALE
+    session.commit()
+    catalog = IndexedDocumentsService(
+        session,
+        settings,
+        LocalStorage(settings),
+        service,
+    )
+
+    assert [item.id for item in catalog.list_indexed()] == [
+        standard.id
+    ]
+    assert not service.has_current_index(standard.id)
 
 
 def test_table_rows_repeat_header_and_keep_row_coordinates() -> None:

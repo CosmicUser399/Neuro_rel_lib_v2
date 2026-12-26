@@ -15,8 +15,16 @@ from app.services.chats import (
     ChatNotFoundError,
     ChatsService,
     QuestionValidationError,
+    SettingsValidationError,
     TitleValidationError,
 )
+from app.services.collections import (
+    CollectionNotFoundError,
+    CollectionsService,
+    CollectionValidationError,
+    LastCollectionNotFoundError,
+)
+from app.services.documents import IndexedDocumentsService
 from app.services.indexing import (
     BuildDisposition,
     IndexBuildFailedError,
@@ -102,6 +110,9 @@ class ChatSummaryResponse(BaseModel):
 
     id: str
     title: str
+    description: str | None = None
+    document_scope: str = "all"
+    applied_collection_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -109,6 +120,7 @@ class ChatSummaryResponse(BaseModel):
 class ChatResponse(ChatSummaryResponse):
     """Conversation with its ordered messages."""
 
+    standard_ids: list[str]
     messages: list[MessageResponse]
 
 
@@ -125,9 +137,47 @@ class AskRequest(BaseModel):
 
 
 class UpdateChatRequest(BaseModel):
-    """Replacement title for a conversation."""
+    """Replacement title and optional conversation settings."""
 
-    title: str
+    title: str | None = None
+    description: str | None = None
+    document_scope: Literal["all", "selected"] | None = None
+    standard_ids: list[str] | None = None
+    applied_collection_id: str | None = None
+
+
+class IndexedDocumentResponse(BaseModel):
+    """A standard that currently has a vector index."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    name: str
+    created_at: datetime
+
+
+class CollectionSummaryResponse(BaseModel):
+    """A saved collection and its available document count."""
+
+    id: str
+    name: str
+    document_count: int
+
+
+class CollectionDetailResponse(BaseModel):
+    """A saved collection and its currently indexed documents."""
+
+    id: str
+    name: str
+    document_count: int
+    documents: list[IndexedDocumentResponse]
+
+
+class CreateCollectionRequest(BaseModel):
+    """Name and document snapshot for a new collection."""
+
+    name: str
+    standard_ids: list[str]
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -232,6 +282,56 @@ def delete_standard(
         ) from error
 
 
+def _catalog(session: Session) -> IndexedDocumentsService:
+    """Return the indexed-document lookup for the current settings."""
+
+    return IndexedDocumentsService(session, get_settings())
+
+
+def _chats(session: Session) -> ChatsService:
+    """Return a chat service bound to the indexed-document catalog."""
+
+    return ChatsService(session, catalog=_catalog(session))
+
+
+def _collections(session: Session) -> CollectionsService:
+    """Return a collection service bound to the indexed catalog."""
+
+    return CollectionsService(session, catalog=_catalog(session))
+
+
+def _chat_detail(session: Session, chat: Chat) -> ChatResponse:
+    """Build a conversation payload with the current document selection."""
+
+    service = _chats(session)
+    return ChatResponse(
+        id=chat.id,
+        title=chat.title,
+        description=chat.description,
+        document_scope=chat.document_scope,
+        applied_collection_id=chat.applied_collection_id,
+        created_at=chat.created_at,
+        updated_at=chat.updated_at,
+        standard_ids=list(service.selected_standard_ids(chat)),
+        messages=[
+            MessageResponse.model_validate(message)
+            for message in chat.messages
+        ],
+    )
+
+
+@router.get(
+    "/documents/indexed",
+    response_model=list[IndexedDocumentResponse],
+)
+def list_indexed_documents(
+    session: DatabaseSession,
+) -> list[Standard]:
+    """List standards that currently have a vector index."""
+
+    return _catalog(session).list_indexed()
+
+
 @router.post(
     "/chats",
     response_model=ChatSummaryResponse,
@@ -243,27 +343,28 @@ def create_chat(
 ) -> Chat:
     """Create an empty persisted conversation."""
 
-    return ChatsService(session).create(request.title)
+    return _chats(session).create(request.title)
 
 
 @router.get("/chats", response_model=list[ChatSummaryResponse])
 def list_chats(session: DatabaseSession) -> list[Chat]:
     """List persisted conversations."""
 
-    return ChatsService(session).list()
+    return _chats(session).list()
 
 
 @router.get("/chats/{chat_id}", response_model=ChatResponse)
-def get_chat(chat_id: str, session: DatabaseSession) -> Chat:
+def get_chat(chat_id: str, session: DatabaseSession) -> ChatResponse:
     """Return one conversation and its messages."""
 
     try:
-        return ChatsService(session).get(chat_id)
+        chat = _chats(session).get(chat_id)
     except ChatNotFoundError as error:
         raise HTTPException(
             status_code=404,
             detail="Chat not found.",
         ) from error
+    return _chat_detail(session, chat)
 
 
 @router.post(
@@ -279,7 +380,7 @@ def ask_chat(
     """Answer and atomically persist one chat question."""
 
     try:
-        return ChatsService(session).ask(chat_id, request.question)
+        return _chats(session).ask(chat_id, request.question)
     except ChatNotFoundError as error:
         raise HTTPException(
             status_code=404,
@@ -295,10 +396,53 @@ def update_chat(
     request: UpdateChatRequest,
     session: DatabaseSession,
 ) -> Chat:
-    """Rename a persisted conversation."""
+    """Rename a conversation or replace its settings."""
 
+    service = _chats(session)
     try:
-        return ChatsService(session).rename(chat_id, request.title)
+        chat = service.get(chat_id)
+        fields = request.model_fields_set
+        settings_fields = {
+            "description",
+            "document_scope",
+            "standard_ids",
+            "applied_collection_id",
+        }
+        if fields & settings_fields:
+            title = request.title if request.title is not None else chat.title
+            description = (
+                request.description
+                if "description" in fields
+                else chat.description
+            )
+            scope = request.document_scope or chat.document_scope
+            if request.standard_ids is not None:
+                standard_ids = request.standard_ids
+            elif chat.document_scope == "selected":
+                standard_ids = [
+                    link.standard_id for link in chat.document_links
+                ]
+            else:
+                standard_ids = list(service.selected_standard_ids(chat))
+            collection_id = (
+                request.applied_collection_id
+                if "applied_collection_id" in fields
+                else chat.applied_collection_id
+            )
+            return service.update_settings(
+                chat_id,
+                title,
+                description,
+                scope,
+                standard_ids,
+                collection_id,
+            )
+        if request.title is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Title cannot be empty.",
+            )
+        return service.rename(chat_id, request.title)
     except ChatNotFoundError as error:
         raise HTTPException(
             status_code=404,
@@ -306,6 +450,118 @@ def update_chat(
         ) from error
     except TitleValidationError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    except SettingsValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@router.get(
+    "/chats/{chat_id}/last-collection",
+    response_model=CollectionDetailResponse,
+)
+def last_chat_collection(
+    chat_id: str,
+    session: DatabaseSession,
+) -> CollectionDetailResponse:
+    """Return the named collection from the latest other answered chat."""
+
+    try:
+        _chats(session).get(chat_id)
+        collection = _collections(session).last_applied(chat_id)
+    except ChatNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Chat not found.",
+        ) from error
+    except LastCollectionNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Last collection is not available.",
+        ) from error
+    return CollectionDetailResponse(
+        id=collection.id,
+        name=collection.name,
+        document_count=collection.document_count,
+        documents=[
+            IndexedDocumentResponse.model_validate(document)
+            for document in collection.documents
+        ],
+    )
+
+
+@router.get(
+    "/document-collections",
+    response_model=list[CollectionSummaryResponse],
+)
+def list_document_collections(
+    session: DatabaseSession,
+) -> list[CollectionSummaryResponse]:
+    """List saved document collections."""
+
+    return [
+        CollectionSummaryResponse(
+            id=item.id,
+            name=item.name,
+            document_count=item.document_count,
+        )
+        for item in _collections(session).list()
+    ]
+
+
+@router.post(
+    "/document-collections",
+    response_model=CollectionDetailResponse,
+    status_code=201,
+)
+def create_document_collection(
+    request: CreateCollectionRequest,
+    session: DatabaseSession,
+) -> CollectionDetailResponse:
+    """Save a named document collection."""
+
+    try:
+        collection = _collections(session).create(
+            request.name,
+            request.standard_ids,
+        )
+    except CollectionValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return CollectionDetailResponse(
+        id=collection.id,
+        name=collection.name,
+        document_count=collection.document_count,
+        documents=[
+            IndexedDocumentResponse.model_validate(document)
+            for document in collection.documents
+        ],
+    )
+
+
+@router.get(
+    "/document-collections/{collection_id}",
+    response_model=CollectionDetailResponse,
+)
+def get_document_collection(
+    collection_id: str,
+    session: DatabaseSession,
+) -> CollectionDetailResponse:
+    """Return one saved document collection."""
+
+    try:
+        collection = _collections(session).get(collection_id)
+    except CollectionNotFoundError as error:
+        raise HTTPException(
+            status_code=404,
+            detail="Collection not found.",
+        ) from error
+    return CollectionDetailResponse(
+        id=collection.id,
+        name=collection.name,
+        document_count=collection.document_count,
+        documents=[
+            IndexedDocumentResponse.model_validate(document)
+            for document in collection.documents
+        ],
+    )
 
 
 @router.delete("/chats/{chat_id}", status_code=204)
@@ -313,7 +569,7 @@ def delete_chat(chat_id: str, session: DatabaseSession) -> None:
     """Delete a conversation and its messages."""
 
     try:
-        ChatsService(session).delete(chat_id)
+        _chats(session).delete(chat_id)
     except ChatNotFoundError as error:
         raise HTTPException(
             status_code=404,

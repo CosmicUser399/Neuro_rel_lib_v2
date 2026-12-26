@@ -43,12 +43,7 @@
 {% endblock %}
 
 {% block content %}
-<div class="row spread">
-    <div>
-        <a href="/chats">← Все диалоги</a>
-        <h1>{{ chat.title }}</h1>
-    </div>
-</div>
+{% include "partials/chat_header.html" %}
 <section id="messages" aria-live="polite">
     {% include "partials/messages.html" %}
 </section>
@@ -69,14 +64,31 @@
         </div>
     </form>
 </section>
+<dialog id="settings-dialog">
+    <div id="settings-body"></div>
+</dialog>
+<dialog id="save-collection-dialog">
+    <div id="save-collection-body"></div>
+</dialog>
+<dialog id="choose-collection-dialog">
+    <div id="choose-collection-body"></div>
+</dialog>
 {% endblock %}
 
 {% block scripts %}
 <script>
     (function () {
+        var chatId = "{{ chat.id }}";
         var messages = document.getElementById("messages");
         var pendingClear = false;
         var waitingForLoad = false;
+        var settingsDialog = document.getElementById("settings-dialog");
+        var saveDialog = document.getElementById(
+            "save-collection-dialog"
+        );
+        var chooseDialog = document.getElementById(
+            "choose-collection-dialog"
+        );
 
         function mathJaxIsReady() {
             var mathJax = window.MathJax;
@@ -136,16 +148,409 @@
             });
         }
 
+        function settingsRoot() {
+            return document.getElementById("settings-panel");
+        }
+
+        function documentRows() {
+            var root = settingsRoot();
+            if (!root) {
+                return [];
+            }
+            return Array.prototype.slice.call(
+                root.querySelectorAll("#document-list .document-row")
+            );
+        }
+
+        function selectedBoxes() {
+            return documentRows().map(function (row) {
+                return row.querySelector('input[name="standard_ids"]');
+            }).filter(Boolean);
+        }
+
+        function selectedIds() {
+            return selectedBoxes().filter(function (box) {
+                return box.checked;
+            }).map(function (box) {
+                return box.value;
+            });
+        }
+
+        function showDraftError(message) {
+            var notice = document.getElementById("settings-draft-error");
+            if (!notice) {
+                return;
+            }
+            if (!message) {
+                notice.hidden = true;
+                notice.textContent = "";
+                return;
+            }
+            notice.hidden = false;
+            notice.textContent = message;
+        }
+
+        function refreshDocumentState() {
+            var boxes = selectedBoxes();
+            var selected = boxes.filter(function (box) {
+                return box.checked;
+            });
+            var count = document.getElementById("selected-count");
+            var allBox = document.getElementById("select-all-documents");
+            var scope = document.getElementById("document-scope");
+            if (count) {
+                count.textContent = "(" + selected.length + ")";
+            }
+            if (allBox) {
+                allBox.checked = boxes.length > 0
+                    && selected.length === boxes.length;
+                allBox.indeterminate = selected.length > 0
+                    && selected.length < boxes.length;
+            }
+            if (scope) {
+                scope.value = (
+                    boxes.length > 0
+                    && selected.length === boxes.length
+                ) ? "all" : "selected";
+            }
+            var saveButton = document.getElementById(
+                "save-settings"
+            );
+            if (saveButton) {
+                saveButton.disabled = boxes.length > 0
+                    && selected.length === 0;
+            }
+            documentRows().forEach(function (row) {
+                var box = row.querySelector(
+                    'input[name="standard_ids"]'
+                );
+                row.dataset.selected = box && box.checked ? "1" : "0";
+            });
+            sortDocuments();
+            filterDocuments();
+        }
+
+        function sortDocuments() {
+            var list = document.getElementById("document-list");
+            if (!list) {
+                return;
+            }
+            var rows = documentRows();
+            rows.sort(function (left, right) {
+                var selectedDelta = Number(right.dataset.selected)
+                    - Number(left.dataset.selected);
+                if (selectedDelta !== 0) {
+                    return selectedDelta;
+                }
+                return (left.dataset.name || "").localeCompare(
+                    right.dataset.name || "",
+                    "ru"
+                );
+            });
+            rows.forEach(function (row) {
+                list.appendChild(row);
+            });
+        }
+
+        function filterDocuments() {
+            var search = document.getElementById("document-search");
+            var dateFrom = document.getElementById("document-date-from");
+            var dateTo = document.getElementById("document-date-to");
+            var query = search ? search.value.trim().toLowerCase() : "";
+            var fromValue = dateFrom ? dateFrom.value : "";
+            var toValue = dateTo ? dateTo.value : "";
+            documentRows().forEach(function (row) {
+                var name = row.dataset.name || "";
+                var date = row.dataset.date || "";
+                var visible = true;
+                if (query && name.indexOf(query) === -1) {
+                    visible = false;
+                }
+                if (fromValue && date < fromValue) {
+                    visible = false;
+                }
+                if (toValue && date > toValue) {
+                    visible = false;
+                }
+                row.hidden = !visible;
+            });
+        }
+
+        function applyDocumentIds(ids, collectionId) {
+            var allowed = {};
+            ids.forEach(function (id) {
+                allowed[id] = true;
+            });
+            selectedBoxes().forEach(function (box) {
+                box.checked = Boolean(allowed[box.value]);
+            });
+            var applied = document.getElementById(
+                "applied-collection-id"
+            );
+            if (applied) {
+                applied.value = collectionId || "";
+            }
+            if (selectedIds().length) {
+                showDraftError("");
+            }
+            refreshDocumentState();
+        }
+
+        function bindSettingsPanel() {
+            var root = settingsRoot();
+            if (!root) {
+                return;
+            }
+            refreshDocumentState();
+            root.addEventListener("change", function (event) {
+                var target = event.target;
+                if (!target) {
+                    return;
+                }
+                if (target.id === "select-all-documents") {
+                    var boxes = selectedBoxes();
+                    var allSelected = boxes.length > 0
+                        && boxes.filter(function (box) {
+                            return box.checked;
+                        }).length === boxes.length;
+                    boxes.forEach(function (box) {
+                        box.checked = !allSelected;
+                    });
+                    var applied = document.getElementById(
+                        "applied-collection-id"
+                    );
+                    if (applied) {
+                        applied.value = "";
+                    }
+                    if (allSelected) {
+                        showDraftError(
+                            "Нужно выбрать хотя бы один документ."
+                        );
+                    } else {
+                        showDraftError("");
+                    }
+                    refreshDocumentState();
+                    return;
+                }
+                if (target.name === "standard_ids") {
+                    if (!target.checked && selectedIds().length === 0) {
+                        target.checked = true;
+                        showDraftError(
+                            "Нужно выбрать хотя бы один документ."
+                        );
+                    } else {
+                        showDraftError("");
+                    }
+                    var appliedField = document.getElementById(
+                        "applied-collection-id"
+                    );
+                    if (appliedField) {
+                        appliedField.value = "";
+                    }
+                    refreshDocumentState();
+                }
+            });
+            ["document-search", "document-date-from", "document-date-to"]
+                .forEach(function (id) {
+                    var field = document.getElementById(id);
+                    if (!field) {
+                        return;
+                    }
+                    field.addEventListener("input", filterDocuments);
+                    field.addEventListener("change", filterDocuments);
+                });
+            var cancel = document.getElementById("cancel-settings");
+            if (cancel) {
+                cancel.addEventListener("click", function () {
+                    settingsDialog.close();
+                });
+            }
+            var saveCollection = document.getElementById(
+                "save-collection"
+            );
+            if (saveCollection) {
+                saveCollection.addEventListener("click", function () {
+                    var ids = selectedIds();
+                    if (!ids.length) {
+                        showDraftError(
+                            "Нужно выбрать хотя бы один документ."
+                        );
+                        return;
+                    }
+                    var params = ids.map(function (id) {
+                        return "standard_ids=" + encodeURIComponent(id);
+                    }).join("&");
+                    fetch(
+                        "/chats/" + chatId + "/collections/new?" + params
+                    ).then(function (response) {
+                        return response.text();
+                    }).then(function (html) {
+                        document.getElementById(
+                            "save-collection-body"
+                        ).innerHTML = html;
+                        saveDialog.showModal();
+                        if (window.htmx) {
+                            window.htmx.process(saveDialog);
+                        }
+                    });
+                });
+            }
+            var lastButton = document.getElementById(
+                "apply-last-collection"
+            );
+            if (lastButton) {
+                lastButton.addEventListener("click", function () {
+                    fetch("/chats/" + chatId + "/last-collection")
+                        .then(function (response) {
+                            return response.json().then(
+                                function (payload) {
+                                    return {
+                                        ok: response.ok,
+                                        payload: payload
+                                    };
+                                }
+                            );
+                        })
+                        .then(function (result) {
+                            if (!result.ok) {
+                                showDraftError(
+                                    result.payload.detail
+                                    || "Последняя подборка недоступна."
+                                );
+                                return;
+                            }
+                            showDraftError("");
+                            applyDocumentIds(
+                                result.payload.standard_ids,
+                                result.payload.id
+                            );
+                        });
+                });
+            }
+            var chooseButton = document.getElementById(
+                "choose-collection"
+            );
+            if (chooseButton) {
+                chooseButton.addEventListener("click", function () {
+                    fetch("/chats/" + chatId + "/collections")
+                        .then(function (response) {
+                            return response.text();
+                        })
+                        .then(function (html) {
+                            document.getElementById(
+                                "choose-collection-body"
+                            ).innerHTML = html;
+                            chooseDialog.showModal();
+                        });
+                });
+            }
+        }
+
+        function openSettings() {
+            fetch("/chats/" + chatId + "/settings")
+                .then(function (response) {
+                    return response.text();
+                })
+                .then(function (html) {
+                    document.getElementById("settings-body").innerHTML =
+                        html;
+                    settingsDialog.showModal();
+                    if (window.htmx) {
+                        window.htmx.process(settingsDialog);
+                    }
+                    bindSettingsPanel();
+                });
+        }
+
         typesetMessages(false);
+
+        document.body.addEventListener("click", function (event) {
+            var target = event.target;
+            if (!target) {
+                return;
+            }
+            if (target.id === "open-settings") {
+                openSettings();
+            }
+            if (target.id === "cancel-save-collection"
+                || target.id === "close-save-collection") {
+                saveDialog.close();
+            }
+            if (target.id === "cancel-choose-collection") {
+                chooseDialog.close();
+            }
+            if (target.id === "cancel-collection-detail") {
+                fetch("/chats/" + chatId + "/collections")
+                    .then(function (response) {
+                        return response.text();
+                    })
+                    .then(function (html) {
+                        document.getElementById(
+                            "choose-collection-body"
+                        ).innerHTML = html;
+                    });
+            }
+            if (target.dataset && target.dataset.collectionId
+                && target.classList.contains("collection-item")) {
+                fetch(
+                    "/chats/" + chatId + "/collections/"
+                    + target.dataset.collectionId
+                ).then(function (response) {
+                    return response.text();
+                }).then(function (html) {
+                    document.getElementById(
+                        "choose-collection-body"
+                    ).innerHTML = html;
+                });
+            }
+            if (target.id === "confirm-collection") {
+                var ids = (target.dataset.standardIds || "")
+                    .split(",")
+                    .filter(Boolean);
+                if (!ids.length) {
+                    return;
+                }
+                applyDocumentIds(ids, target.dataset.collectionId);
+                chooseDialog.close();
+            }
+        });
 
         document.body.addEventListener(
             "htmx:afterSwap",
             function (event) {
                 var target = event.detail && event.detail.target;
-                if (!target || target.id !== "messages") {
+                if (!target) {
                     return;
                 }
-                typesetMessages(true);
+                if (target.id === "messages") {
+                    typesetMessages(true);
+                }
+                if (target.id === "settings-body") {
+                    bindSettingsPanel();
+                }
+                if (target.id === "chat-header") {
+                    settingsDialog.close();
+                    document.title = (
+                        document.querySelector("#chat-header h1")
+                        .textContent
+                        + " · Engineering Standards RAG"
+                    );
+                }
+            }
+        );
+
+        document.body.addEventListener(
+            "htmx:beforeSwap",
+            function (event) {
+                var xhr = event.detail && event.detail.xhr;
+                if (!xhr || xhr.getResponseHeader("HX-Retarget")
+                    !== "#chat-header") {
+                    return;
+                }
+                event.detail.target = document.getElementById(
+                    "chat-header"
+                );
+                event.detail.shouldSwap = true;
             }
         );
     })();

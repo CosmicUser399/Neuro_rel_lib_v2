@@ -28,6 +28,13 @@ class ProcessingStatus(StrEnum):
     STALE = "stale"
 
 
+class DocumentScope(StrEnum):
+    """Whether a chat searches the whole indexed corpus or a subset."""
+
+    ALL = "all"
+    SELECTED = "selected"
+
+
 class Standard(Base):
     """An uploaded engineering standard."""
 
@@ -74,6 +81,14 @@ class Standard(Base):
     citations: Mapped[list["Citation"]] = relationship(
         back_populates="standard",
     )
+    chat_links: Mapped[list["ChatDocument"]] = relationship(
+        back_populates="standard",
+        cascade="all, delete-orphan",
+    )
+    collection_links: Mapped[list["DocumentCollectionItem"]] = relationship(
+        back_populates="standard",
+        cascade="all, delete-orphan",
+    )
 
 
 class IndexBuild(Base):
@@ -114,6 +129,51 @@ class IndexBuild(Base):
     )
 
 
+class DocumentCollection(Base):
+    """A named reusable set of indexed documents."""
+
+    __tablename__ = "document_collections"
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=_new_id,
+    )
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utc_now,
+        nullable=False,
+    )
+
+    items: Mapped[list["DocumentCollectionItem"]] = relationship(
+        back_populates="collection",
+        cascade="all, delete-orphan",
+    )
+
+
+class DocumentCollectionItem(Base):
+    """One document stored in a named collection."""
+
+    __tablename__ = "document_collection_items"
+
+    collection_id: Mapped[str] = mapped_column(
+        ForeignKey("document_collections.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    standard_id: Mapped[str] = mapped_column(
+        ForeignKey("standards.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+    collection: Mapped[DocumentCollection] = relationship(
+        back_populates="items",
+    )
+    standard: Mapped[Standard] = relationship(
+        back_populates="collection_links",
+    )
+
+
 class Chat(Base):
     """A persisted conversation."""
 
@@ -129,7 +189,19 @@ class Chat(Base):
         default="New chat",
         nullable=False,
     )
+    description: Mapped[str | None] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
+    document_scope: Mapped[str] = mapped_column(
+        String(20),
+        default=DocumentScope.ALL,
+        nullable=False,
+    )
+    applied_collection_id: Mapped[str | None] = mapped_column(
+        ForeignKey(
+            "document_collections.id",
+            ondelete="SET NULL",
+        ),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=_utc_now,
@@ -147,6 +219,29 @@ class Chat(Base):
         cascade="all, delete-orphan",
         order_by="Message.created_at",
     )
+    document_links: Mapped[list["ChatDocument"]] = relationship(
+        back_populates="chat",
+        cascade="all, delete-orphan",
+    )
+    applied_collection: Mapped[DocumentCollection | None] = relationship()
+
+
+class ChatDocument(Base):
+    """One document explicitly selected for a chat."""
+
+    __tablename__ = "chat_documents"
+
+    chat_id: Mapped[str] = mapped_column(
+        ForeignKey("chats.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    standard_id: Mapped[str] = mapped_column(
+        ForeignKey("standards.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+    chat: Mapped[Chat] = relationship(back_populates="document_links")
+    standard: Mapped[Standard] = relationship(back_populates="chat_links")
 
 
 class Message(Base):

@@ -1,0 +1,129 @@
+<div class="dialog-body" id="settings-panel">
+    <h2>Настройки диалога</h2>
+    {% if error_message %}
+    <p class="notice error" role="alert">{{ error_message }}</p>
+    {% endif %}
+    <form
+        id="chat-settings-form"
+        class="stack"
+        hx-post="/chats/{{ chat.id }}/settings"
+        hx-target="#settings-body"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button">
+        <label for="settings-title"><strong>Название диалога</strong></label>
+        <input
+            id="settings-title"
+            name="title"
+            type="text"
+            value="{{ title_value }}"
+            maxlength="255"
+            required>
+        <label for="settings-description">
+            <strong>Описание диалога</strong>
+        </label>
+        <textarea
+            id="settings-description"
+            name="description">{{ description_value }}</textarea>
+        <div>
+            <strong>
+                Документы диалога
+                <span id="selected-count">({{ selected_count }})</span>
+            </strong>
+        </div>
+        <div class="row spread settings-docs-toolbar">
+            <label class="document-row">
+                <input
+                    id="select-all-documents"
+                    type="checkbox"
+                    {% if all_selected %}checked{% endif %}>
+                <span>Все документы</span>
+            </label>
+            <div class="row">
+                <button
+                    class="secondary"
+                    type="button"
+                    id="apply-last-collection">
+                    Последняя подборка
+                </button>
+                <button
+                    class="secondary"
+                    type="button"
+                    id="choose-collection">
+                    Выбрать подборку
+                </button>
+            </div>
+        </div>
+        <div class="row settings-filters">
+            <input
+                id="document-search"
+                type="search"
+                placeholder="Поиск по названию"
+                autocomplete="off">
+            <label>
+                с
+                <input id="document-date-from" type="date">
+            </label>
+            <label>
+                по
+                <input id="document-date-to" type="date">
+            </label>
+        </div>
+        <div class="document-list" id="document-list">
+            {% if documents %}
+                {% for document in documents %}
+                <label
+                    class="document-row"
+                    data-name="{{ document.name|lower }}"
+                    data-date="{{ document.created_at.strftime('%Y-%m-%d') }}"
+                    data-selected="{{ '1' if document.id in selected_ids else '0' }}">
+                    <input
+                        type="checkbox"
+                        name="standard_ids"
+                        value="{{ document.id }}"
+                        {% if document.id in selected_ids %}checked{% endif %}>
+                    <span>
+                        {{ document.name }}
+                        <span class="muted">
+                            {{ document.created_at.strftime("%d.%m.%Y") }}
+                        </span>
+                    </span>
+                </label>
+                {% endfor %}
+            {% else %}
+            <p class="muted">
+                Нет документов с векторным индексом.
+            </p>
+            {% endif %}
+        </div>
+        <input
+            type="hidden"
+            name="document_scope"
+            id="document-scope"
+            value="{{ document_scope }}">
+        <input
+            type="hidden"
+            name="applied_collection_id"
+            id="applied-collection-id"
+            value="{{ applied_collection_id or '' }}">
+        <p class="notice error" id="settings-draft-error" hidden></p>
+        <div class="row spread settings-actions">
+            <div class="row">
+                <button type="submit" id="save-settings">
+                    Сохранить
+                </button>
+                <button
+                    class="secondary"
+                    type="button"
+                    id="cancel-settings">
+                    Отмена
+                </button>
+            </div>
+            <button
+                class="secondary"
+                type="button"
+                id="save-collection">
+                Сохранить подборку
+            </button>
+        </div>
+    </form>
+</div>

@@ -1,0 +1,10 @@
+<div class="row spread" id="chat-header">
+    <div>
+        <a href="/chats">← Все диалоги</a>
+        <h1>{{ chat.title }}</h1>
+        {% if chat.description %}
+        <p class="muted" id="chat-description">{{ chat.description }}</p>
+        {% endif %}
+    </div>
+    <button type="button" id="open-settings">Настройки</button>
+</div>

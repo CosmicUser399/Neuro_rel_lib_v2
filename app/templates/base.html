@@ -68,7 +68,16 @@
         button.danger {
             background: #b42318;
         }
-        input[type="text"] {
+        button:disabled,
+        button.secondary:disabled,
+        button.danger:disabled {
+            background: #c5cddb;
+            color: #6b7385;
+            cursor: not-allowed;
+        }
+        input[type="text"],
+        input[type="search"],
+        input[type="date"] {
             border: 1px solid #dfe4ee;
             border-radius: .45rem;
             box-sizing: border-box;
@@ -76,6 +85,79 @@
             font: inherit;
             min-width: 12rem;
             padding: .6rem .75rem;
+        }
+        dialog {
+            border: 1px solid #dfe4ee;
+            border-radius: .75rem;
+            max-width: 42rem;
+            padding: 0;
+            width: calc(100% - 2rem);
+        }
+        #settings-dialog {
+            max-width: 56rem;
+        }
+        .settings-actions {
+            align-items: center;
+        }
+        .settings-docs-toolbar {
+            align-items: center;
+        }
+        .settings-docs-toolbar .document-row {
+            padding: 0;
+        }
+        .settings-filters {
+            flex-wrap: nowrap;
+        }
+        .settings-filters input[type="search"] {
+            flex: 1 1 14rem;
+            min-width: 12rem;
+        }
+        .settings-filters label {
+            align-items: center;
+            display: flex;
+            flex: 0 0 auto;
+            gap: .4rem;
+            white-space: nowrap;
+        }
+        .settings-filters input[type="date"] {
+            flex: 0 0 11rem;
+            min-width: 11rem;
+            width: 11rem;
+        }
+        dialog::backdrop {
+            background: rgb(23 32 51 / .45);
+        }
+        .dialog-body {
+            padding: 1rem;
+        }
+        .dialog-body h2 {
+            margin-top: 0;
+        }
+        .document-list {
+            border: 1px solid #dfe4ee;
+            border-radius: .45rem;
+            max-height: 16rem;
+            overflow: auto;
+            padding: .5rem .75rem;
+        }
+        .document-row {
+            align-items: flex-start;
+            display: flex;
+            gap: .6rem;
+            padding: .35rem 0;
+        }
+        .document-row[hidden] {
+            display: none;
+        }
+        .stack {
+            display: grid;
+            gap: .75rem;
+        }
+        .collection-item {
+            background: #f5f7fb;
+            color: inherit;
+            text-align: left;
+            width: 100%;
         }
         .grow {
             flex: 1;
@@ -187,6 +269,16 @@
             display: none;
         }
         @media (max-width: 700px) {
+            .settings-docs-toolbar,
+            .settings-filters {
+                flex-wrap: wrap;
+            }
+            .settings-filters input[type="search"],
+            .settings-filters input[type="date"] {
+                flex: 1 1 12rem;
+                min-width: 12rem;
+                width: auto;
+            }
             table, tbody, tr, td {
                 display: block;
             }

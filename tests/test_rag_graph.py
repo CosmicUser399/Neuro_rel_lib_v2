@@ -644,3 +644,36 @@ def test_table_excerpt_keeps_cell_formulas_whole(
     assert display in excerpt
     assert "<td>A</td>" in excerpt
     assert "<td>B</td>" in excerpt
+
+
+def test_graph_searches_only_allowed_standards(tmp_path: Path) -> None:
+    session, settings, storage, standards = _parts(tmp_path)
+    identifiers = (standards[0].id,)
+    retriever = StubRetriever(
+        {
+            standards[0].id: [
+                _hit(standards[0].id, standards[0].name, "4.1", 0.4)
+            ],
+            standards[1].id: [
+                _hit(standards[1].id, standards[1].name, "7.2", 0.5)
+            ],
+        }
+    )
+    graph = RAGGraph(
+        session,
+        StubModel(identifiers),
+        retriever,
+        settings,
+        storage,
+    )
+
+    result = graph.invoke(
+        "Каковы требования?",
+        allowed_standard_ids=identifiers,
+    )
+
+    assert result.found
+    assert {item[0] for item in retriever.queries} == {standards[0].id}
+    assert standards[1].id not in {
+        citation.standard_id for citation in result.citations
+    }

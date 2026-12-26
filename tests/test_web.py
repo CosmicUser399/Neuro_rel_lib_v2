@@ -8,26 +8,34 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.core.config import Settings
 from app.db.base import Base
+from app.db.models import ProcessingStatus, Standard
 from app.db.session import get_session
 from app.main import app
 from app.web.routes import _standard_row, templates
 
 
 @pytest.fixture
-def client() -> Generator[TestClient, None, None]:
-    """Provide an application client with an isolated database."""
+def engine() -> Engine:
+    """Create an isolated in-memory database engine."""
 
-    engine = create_engine(
+    database = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    Base.metadata.create_all(engine)
+    Base.metadata.create_all(database)
+    return database
+
+
+@pytest.fixture
+def client(engine) -> Generator[TestClient, None, None]:
+    """Provide an application client with an isolated database."""
 
     def override_session() -> Generator[Session, None, None]:
         with Session(engine) as session:
@@ -37,6 +45,23 @@ def client() -> Generator[TestClient, None, None]:
     with TestClient(app) as test_client:
         yield test_client
     app.dependency_overrides.clear()
+
+
+def _add_standard(engine: Engine, name: str, digest: str) -> Standard:
+    """Insert one ready standard into the isolated database."""
+
+    with Session(engine) as session:
+        standard = Standard(
+            name=name,
+            source_filename=f"{name}.md",
+            sha256=digest * 64,
+            status=ProcessingStatus.READY,
+        )
+        session.add(standard)
+        session.commit()
+        session.refresh(standard)
+        session.expunge(standard)
+        return standard
 
 
 def test_standards_page_renders_upload_workspace(
@@ -485,6 +510,7 @@ def test_chat_page_loads_mathjax_contract(client: TestClient) -> None:
     assert "htmx:afterSwap" in page.text
     assert "typesetClear" in page.text
     assert 'id="question"' in page.text
+    assert "Настройки" in page.text
 
 
 def test_history_and_standards_pages_omit_mathjax(
@@ -589,3 +615,75 @@ def test_messages_partial_keeps_long_closed_formula_excerpt() -> None:
     assert formula in html
     assert "$$R = K W / W_T$$" in html
     assert "Конец пункта." in html
+
+
+def test_chat_settings_save_collections_and_reject_empty_selection(
+    client: TestClient,
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _add_standard(engine, "ГОСТ A", "a")
+    second = _add_standard(engine, "ГОСТ B", "b")
+    monkeypatch.setattr(
+        "app.services.indexing.IndexingService.has_index",
+        lambda self, standard_id: True,
+    )
+    created = client.post("/api/chats", json={"title": "Черновик"})
+    chat_id = created.json()["id"]
+
+    page = client.get(f"/chats/{chat_id}")
+    assert "Настройки" in page.text
+
+    form = client.get(f"/chats/{chat_id}/settings")
+    assert form.status_code == 200
+    assert "Название диалога" in form.text
+    assert "Документы диалога" in form.text
+    assert "Все документы" in form.text
+    assert "ГОСТ A" in form.text
+    assert "ГОСТ B" in form.text
+    assert "(2)" in form.text
+
+    empty = client.post(
+        f"/chats/{chat_id}/settings",
+        data={
+            "title": "Черновик",
+            "description": "",
+            "document_scope": "selected",
+        },
+    )
+    assert empty.status_code == 200
+    assert "хотя бы один документ" in empty.text
+
+    saved = client.post(
+        f"/chats/{chat_id}/settings",
+        data={
+            "title": "Клапаны",
+            "description": "Только ГОСТ A",
+            "document_scope": "selected",
+            "standard_ids": first.id,
+        },
+    )
+    assert saved.status_code == 200
+    assert "Клапаны" in saved.text
+    assert "Только ГОСТ A" in saved.text
+    detail = client.get(f"/api/chats/{chat_id}").json()
+    assert detail["document_scope"] == "selected"
+    assert detail["standard_ids"] == [first.id]
+    assert detail["description"] == "Только ГОСТ A"
+
+    collection = client.post(
+        f"/chats/{chat_id}/collections",
+        data={"name": "Клапаны", "standard_ids": first.id},
+    )
+    assert collection.status_code == 200
+    assert "сохранена" in collection.text
+    listed = client.get("/api/document-collections").json()
+    assert listed[0]["name"] == "Клапаны"
+    assert listed[0]["document_count"] == 1
+
+    other = client.post("/api/chats", json={"title": "Другой"}).json()
+    missing = client.get(f"/api/chats/{other['id']}/last-collection")
+    assert missing.status_code == 404
+
+    indexed = client.get("/api/documents/indexed").json()
+    assert {item["id"] for item in indexed} == {first.id, second.id}

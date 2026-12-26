@@ -1,0 +1,39 @@
+<div class="dialog-body">
+    <h2>Сохранить подборку</h2>
+    <p>
+        Выбрано документов:
+        <strong id="save-collection-count">{{ selected_count }}</strong>
+    </p>
+    {% if error_message %}
+    <p class="notice error" role="alert">{{ error_message }}</p>
+    {% endif %}
+    <form
+        id="save-collection-form"
+        class="stack"
+        hx-post="/chats/{{ chat.id }}/collections"
+        hx-target="#save-collection-body"
+        hx-swap="innerHTML"
+        hx-disabled-elt="find button">
+        {% for standard_id in selected_ids %}
+        <input type="hidden" name="standard_ids" value="{{ standard_id }}">
+        {% endfor %}
+        <label for="collection-name"><strong>Название подборки</strong></label>
+        <input
+            id="collection-name"
+            name="name"
+            type="text"
+            value="{{ name_value }}"
+            maxlength="255"
+            required
+            autofocus>
+        <div class="row">
+            <button type="submit">Сохранить</button>
+            <button
+                class="secondary"
+                type="button"
+                id="cancel-save-collection">
+                Отмена
+            </button>
+        </div>
+    </form>
+</div>
